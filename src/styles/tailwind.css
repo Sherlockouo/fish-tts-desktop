@@ -1,0 +1,42 @@
+/* Import HeroUI styles (includes Tailwind CSS v4 + theme + components) */
+@import "@heroui/styles";
+
+/* Tell Tailwind to scan our source files for class usage */
+@source "../**/*.{tsx,ts,html}";
+@source "../../node_modules/@heroui/theme/dist/**/*.js";
+
+/* Custom app styles */
+@layer utilities {
+  /* Electron window drag area */
+  .drag-region {
+    -webkit-app-region: drag;
+  }
+  .no-drag-region {
+    -webkit-app-region: no-drag;
+  }
+}
+
+/* Thin scrollbar styling */
+::-webkit-scrollbar {
+  width: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: hsl(var(--heroui-default-300));
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: hsl(var(--heroui-default-400));
+}
+
+/* Audio element styling */
+audio {
+  width: 100%;
+  height: 32px;
+  border-radius: 8px;
+}
