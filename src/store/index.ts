@@ -7,30 +7,46 @@ import { createContext, useContext } from 'react';
 import { VoiceStore } from './VoiceStore';
 import { HistoryStore } from './HistoryStore';
 import { PlaygroundStore } from './PlaygroundStore';
-import { BatchStore } from './BatchStore';
+import { TimelineStore } from './TimelineStore';
+import { SettingsStore } from './SettingsStore';
+import { ScriptStore } from './ScriptStore';
+
+export type AppPage = 'studio' | 'voices' | 'history' | 'settings';
 
 export class RootStore {
   voiceStore: VoiceStore;
   historyStore: HistoryStore;
   playgroundStore: PlaygroundStore;
-  batchStore: BatchStore;
+  timelineStore: TimelineStore;
+  settingsStore: SettingsStore;
+  scriptStore: ScriptStore;
   commandPaletteOpen = false;
-  theme: 'dark' | 'light' = 'dark';
+  activePage: AppPage = 'studio';
+  theme: 'dark' | 'light' = 'light';
   toast: string | null = null;
 
   constructor() {
     this.voiceStore = new VoiceStore(this);
     this.historyStore = new HistoryStore(this);
     this.playgroundStore = new PlaygroundStore(this);
-    this.batchStore = new BatchStore(this);
-    this.theme = (localStorage.getItem('theme') as 'dark' | 'light') || 'dark';
+    this.timelineStore = new TimelineStore(this);
+    this.settingsStore = new SettingsStore(this);
+    this.scriptStore = new ScriptStore(this);
+    this.theme = (localStorage.getItem('theme') as 'dark' | 'light') || 'light';
+    this.applyTheme(this.theme);
     makeAutoObservable(this, {
+      setActivePage: action,
+      setTheme: action,
       toggleTheme: action,
       openCommandPalette: action,
       closeCommandPalette: action,
       showToast: action,
       clearToast: action,
     });
+  }
+
+  setActivePage(page: AppPage): void {
+    this.activePage = page;
   }
 
   openCommandPalette(): void {
@@ -41,10 +57,20 @@ export class RootStore {
     this.commandPaletteOpen = false;
   }
 
+  setTheme(theme: 'dark' | 'light'): void {
+    this.theme = theme;
+    this.applyTheme(theme);
+  }
+
   toggleTheme(): void {
-    this.theme = this.theme === 'dark' ? 'light' : 'dark';
-    localStorage.setItem('theme', this.theme);
-    document.documentElement.setAttribute('data-theme', this.theme);
+    this.setTheme(this.theme === 'dark' ? 'light' : 'dark');
+  }
+
+  private applyTheme(theme: 'dark' | 'light'): void {
+    localStorage.setItem('theme', theme);
+    document.documentElement.setAttribute('data-theme', theme);
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    document.documentElement.classList.toggle('light', theme === 'light');
   }
 
   showToast(message: string): void {

@@ -23,6 +23,44 @@ declare global {
     timestamp: number;
   }
 
+  interface AppSettings {
+    deepSeekApiKey?: string;
+    deepSeekModel?: string;
+    hasDeepSeekKey?: boolean;
+  }
+
+  interface GenerateScriptRequest {
+    requestId: string;
+    sourceText: string;
+    style: string;
+    model?: string;
+  }
+
+  interface GeneratedScriptRole {
+    name: string;
+    type: 'character' | 'narrator';
+    description: string;
+    voiceId?: string;
+  }
+
+  interface GeneratedScriptLine {
+    id?: string;
+    role: string;
+    text: string;
+    emotion?: string;
+    voiceId?: string;
+  }
+
+  interface GeneratedScript {
+    roles: GeneratedScriptRole[];
+    lines: GeneratedScriptLine[];
+  }
+
+  interface GeneratedScriptPartial {
+    requestId: string;
+    result: GeneratedScript;
+  }
+
   interface ElectronAPI {
     /** §11: Batch IPC — single round-trip for multiple queries */
     dbBatch: (queries: BatchQuery[]) => Promise<unknown[]>;
@@ -38,8 +76,22 @@ declare global {
     saveAudio: (bytes: number[], ext: string) => Promise<string>;
     /** Export audio file to destination dir */
     exportAudio: (filename: string, dstDir: string) => Promise<void>;
+    /** Export audio file to destination dir with a readable filename */
+    exportAudioAs: (filename: string, dstDir: string, exportName: string) => Promise<void>;
+    /** Read saved audio bytes */
+    readAudio: (filename: string) => Promise<number[]>;
     /** Open native directory picker */
     pickExportDir: () => Promise<string | null>;
+    /** Load app settings from main process storage */
+    getSettings: () => Promise<AppSettings>;
+    /** Save app settings in main process storage */
+    saveSettings: (settings: AppSettings) => Promise<void>;
+    /** Test DeepSeek credentials without persisting new input */
+    testDeepSeek: (settings: AppSettings) => Promise<{ ok: boolean }>;
+    /** Generate structured dubbing script via DeepSeek */
+    generateScript: (request: GenerateScriptRequest) => Promise<GeneratedScript>;
+    /** Subscribe to successful parsed script snapshots while streaming */
+    onScriptPartial: (callback: (payload: GeneratedScriptPartial) => void) => () => void;
   }
 
   interface Window {

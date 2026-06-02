@@ -6,7 +6,7 @@ import type { RootStore } from '../store';
 
 /**
  * Register global keyboard shortcuts.
- * §7: Command palette (Cmd+K), generate (g), tab-switch (1/2), theme (t).
+ * §7: Command palette (Cmd+K), generate (g), page switch (1/2), theme (t).
  */
 export function registerShortcuts(store: RootStore): void {
   document.addEventListener('keydown', (e: KeyboardEvent) => {
@@ -32,22 +32,30 @@ export function registerShortcuts(store: RootStore): void {
     if (isInputFocused) return;
 
     switch (e.key) {
-      // 'g' → Generate TTS for current text
+      // 'g' → Generate for the current page
       case 'g': {
         e.preventDefault();
-        store.playgroundStore.generate();
+        if (store.activePage === 'voices') {
+          void store.playgroundStore.generate();
+        } else if (store.activePage === 'studio') {
+          if (store.scriptStore.lines.length === 0 && store.scriptStore.canGenerate && store.settingsStore.hasDeepSeekKey) {
+            void store.scriptStore.generate();
+          } else {
+            void store.timelineStore.generateAll();
+          }
+        }
         break;
       }
 
-      // '1' → Single mode
+      // '1' → Script / Timeline studio
       case '1': {
-        store.playgroundStore.setActiveTab('single');
+        store.setActivePage('studio');
         break;
       }
 
-      // '2' → Batch mode
+      // '2' → Voice management / Single test
       case '2': {
-        store.playgroundStore.setActiveTab('batch');
+        store.setActivePage('voices');
         break;
       }
 

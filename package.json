@@ -4,9 +4,11 @@
   "description": "TTS Workshop — Electron + React + MobX + HeroUI",
   "main": "dist-electron/main.js",
   "scripts": {
-    "dev": "concurrently -k \"npm run dev:main\" \"npm run dev:renderer\"",
+    "dev": "npm run dev:main:build && concurrently -k \"npm run dev:main:watch\" \"npm run dev:renderer\" \"npm run dev:electron\"",
     "dev:renderer": "vite",
-    "dev:main": "tsc -p tsconfig.main.json --watch & electron .",
+    "dev:main:build": "tsc -p tsconfig.main.json",
+    "dev:main:watch": "tsc -p tsconfig.main.json --watch --preserveWatchOutput",
+    "dev:electron": "node scripts/dev-electron.cjs",
     "build": "tsc -p tsconfig.main.json && vite build",
     "build:electron": "npm run build && electron-builder",
     "postinstall": "electron-rebuild -f -w better-sqlite3",

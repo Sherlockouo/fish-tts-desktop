@@ -24,15 +24,12 @@ export class PlaygroundStore {
   currentAudioFilename: string | null = null;
   error: string | null = null;
 
-  // Tab state
-  activeTab: 'single' | 'batch' = 'single';
-
   constructor(public rootStore: RootStore) {
     makeAutoObservable(this);
   }
 
-  setActiveTab(tab: 'single' | 'batch'): void {
-    this.activeTab = tab;
+  setVoiceId(voiceId: string): void {
+    this.voiceId = voiceId;
   }
 
   /** Build TTSParams from current state */

@@ -6,6 +6,68 @@
 @source "../../node_modules/@heroui/theme/dist/**/*.js";
 
 /* Custom app styles */
+@layer base {
+  :root,
+  html[data-theme="light"] {
+    color-scheme: light;
+    --heroui-background: 36 18% 90%;
+    --heroui-foreground: 32 24% 11%;
+    --heroui-surface: 36 30% 97%;
+    --heroui-surface-secondary: 34 24% 93%;
+    --heroui-surface-tertiary: 33 24% 88%;
+    --heroui-muted: 31 10% 48%;
+    --heroui-border: 33 18% 84%;
+    --heroui-border-secondary: 32 19% 76%;
+    --heroui-separator: 34 15% 84%;
+    --heroui-accent: 28 78% 34%;
+    --heroui-accent-soft: 30 88% 90%;
+    --heroui-primary-500: 28 78% 44%;
+    --heroui-success-500: 148 45% 38%;
+    --heroui-danger-500: 0 66% 48%;
+    --heroui-warning-500: 38 86% 50%;
+    --heroui-default-200: 35 22% 90%;
+    --heroui-default-300: 34 18% 82%;
+    --heroui-default-400: 32 14% 62%;
+    --heroui-foreground-500: 31 10% 48%;
+  }
+
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --heroui-background: 32 13% 8%;
+    --heroui-foreground: 36 34% 93%;
+    --heroui-surface: 30 12% 12%;
+    --heroui-surface-secondary: 30 10% 16%;
+    --heroui-surface-tertiary: 29 11% 21%;
+    --heroui-muted: 34 12% 62%;
+    --heroui-border: 30 10% 24%;
+    --heroui-border-secondary: 29 12% 32%;
+    --heroui-separator: 30 10% 22%;
+    --heroui-accent: 31 84% 56%;
+    --heroui-accent-soft: 30 47% 22%;
+    --heroui-primary-500: 31 84% 56%;
+    --heroui-success-500: 148 48% 48%;
+    --heroui-danger-500: 0 72% 62%;
+    --heroui-warning-500: 38 88% 58%;
+    --heroui-default-200: 30 10% 18%;
+    --heroui-default-300: 30 10% 25%;
+    --heroui-default-400: 31 8% 45%;
+    --heroui-foreground-500: 34 12% 62%;
+  }
+
+  html,
+  body,
+  #app {
+    min-height: 100%;
+  }
+
+  body {
+    background:
+      radial-gradient(circle at top left, hsl(var(--heroui-accent-soft) / 0.42), transparent 32rem),
+      hsl(var(--heroui-background));
+    color: hsl(var(--heroui-foreground));
+  }
+}
+
 @layer utilities {
   /* Electron window drag area */
   .drag-region {
@@ -13,6 +75,17 @@
   }
   .no-drag-region {
     -webkit-app-region: no-drag;
+  }
+
+  .tts-shell-card {
+    background: hsl(var(--heroui-surface) / 0.9);
+    border: 1px solid hsl(var(--heroui-border) / 0.78);
+    box-shadow: 0 24px 80px hsl(var(--heroui-foreground) / 0.08);
+  }
+
+  .tts-soft-card {
+    background: hsl(var(--heroui-surface) / 0.82);
+    border: 1px solid hsl(var(--heroui-border) / 0.72);
   }
 }
 

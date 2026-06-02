@@ -9,6 +9,9 @@ import fs from 'fs';
 import { initDatabase } from './db';
 import { registerIpcHandlers } from './ipc';
 
+const DEV_SERVER_URL = process.env.TTS_WORKSHOP_DEV_SERVER_URL || 'http://127.0.0.1:5176/';
+const AUDIO_FILENAME_PATTERN = /^[0-9a-f-]{36}\.(wav|mp3|pcm|opus)$/i;
+
 let mainWindow: BrowserWindow | null = null;
 
 function createWindow(): void {
@@ -30,7 +33,7 @@ function createWindow(): void {
 
   // Dev: load Vite dev server; Prod: load built files
   if (process.env.NODE_ENV === 'development' || !app.isPackaged) {
-    mainWindow.loadURL('http://localhost:5173');
+    mainWindow.loadURL(DEV_SERVER_URL);
     mainWindow.webContents.openDevTools({ mode: 'bottom' });
   } else {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
@@ -53,9 +56,27 @@ function registerAudioProtocol(): void {
   protocol.registerFileProtocol('app-audio', (request, callback) => {
     // app-audio://filename.wav → userData/audio/filename.wav
     const filename = decodeURIComponent(request.url.replace('app-audio://', ''));
-    const filePath = path.join(audioDir, filename);
-    callback({ path: filePath });
+    try {
+      const filePath = resolveAudioPath(audioDir, filename);
+      callback({ path: filePath });
+    } catch {
+      callback({ error: -6 });
+    }
   });
+}
+
+function resolveAudioPath(audioDir: string, filename: string): string {
+  if (!AUDIO_FILENAME_PATTERN.test(filename) || path.basename(filename) !== filename) {
+    throw new Error(`Invalid audio filename: ${filename}`);
+  }
+
+  const resolvedAudioDir = path.resolve(audioDir);
+  const resolvedFilePath = path.resolve(resolvedAudioDir, filename);
+  if (!resolvedFilePath.startsWith(`${resolvedAudioDir}${path.sep}`)) {
+    throw new Error(`Invalid audio path: ${filename}`);
+  }
+
+  return resolvedFilePath;
 }
 
 app.whenReady().then(() => {

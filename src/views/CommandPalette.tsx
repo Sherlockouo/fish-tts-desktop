@@ -22,15 +22,40 @@ const CommandPalette: React.FC = observer(() => {
 
   // Build command list
   const commands: CommandItem[] = [
-    { id: 'generate', label: 'Generate TTS', action: () => { playgroundStore.generate(); close(); } },
+    {
+      id: 'generate-current',
+      label: 'Generate Current Page',
+      action: () => {
+        if (store.activePage === 'voices') {
+          void playgroundStore.generate();
+        } else if (store.activePage === 'studio') {
+          if (store.scriptStore.lines.length === 0 && store.scriptStore.canGenerate && store.settingsStore.hasDeepSeekKey) {
+            void store.scriptStore.generate();
+          } else {
+            void store.timelineStore.generateAll();
+          }
+        }
+        close();
+      },
+    },
+    {
+      id: 'generate-script',
+      label: 'Generate Script',
+      action: () => { void store.scriptStore.generate(); close(); },
+    },
+    {
+      id: 'generate-timeline',
+      label: 'Generate Timeline Audio',
+      action: () => { void store.timelineStore.generateAll(); close(); },
+    },
     { id: 'refresh-voices', label: 'Refresh Voices', action: () => { voiceStore.fetchFromServer(); close(); } },
     { id: 'toggle-theme', label: 'Toggle Theme', action: () => { store.toggleTheme(); close(); } },
-    { id: 'tab-single', label: 'Switch to Single Mode', action: () => { playgroundStore.setActiveTab('single'); close(); } },
-    { id: 'tab-batch', label: 'Switch to Batch Mode', action: () => { playgroundStore.setActiveTab('batch'); close(); } },
+    { id: 'page-voice-test', label: 'Open Voice / Single Test', action: () => { store.setActivePage('voices'); close(); } },
+    { id: 'page-studio', label: 'Open Script / Timeline', action: () => { store.setActivePage('studio'); close(); } },
     ...voiceStore.voices.map((v) => ({
       id: `voice-${v.id}`,
       label: `Select Voice: ${v.id}`,
-      action: () => { playgroundStore.voiceId = v.id; close(); },
+      action: () => { playgroundStore.setVoiceId(v.id); close(); },
     })),
   ];
 
@@ -78,7 +103,7 @@ const CommandPalette: React.FC = observer(() => {
 
   return (
     <div
-      className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-start justify-center pt-[120px] z-[1000] animate-appearance-in"
+      className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-start justify-center pt-[120px] z-1000 animate-appearance-in"
       onClick={close}
     >
       <div
@@ -88,7 +113,7 @@ const CommandPalette: React.FC = observer(() => {
         {/* Search input */}
         <div className="p-3 border-b border-separator">
           <div className="flex items-center gap-2 px-3 py-2 bg-surface-secondary rounded-xl">
-            <Search size={16} className="text-muted flex-shrink-0" />
+            <Search size={16} className="text-muted shrink-0" />
             <input
               ref={inputRef}
               className="flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted"

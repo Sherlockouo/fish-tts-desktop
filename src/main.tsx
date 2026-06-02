@@ -21,9 +21,10 @@ async function bootstrap(): Promise<void> {
   // Phase 2: Load data from local database via IPC (skip if no Electron)
   try {
     performance.mark('db-open-start');
-    const [voices, history] = await dbClient.batch([
+    const [voices, history, scriptHistory] = await dbClient.batch([
       { type: 'select', sql: 'SELECT * FROM voices ORDER BY id', params: [] },
       { type: 'select', sql: 'SELECT * FROM history ORDER BY created_at DESC LIMIT 200', params: [] },
+      { type: 'select', sql: 'SELECT * FROM script_history ORDER BY updated_at DESC LIMIT 100', params: [] },
     ]);
     performance.mark('db-open-end');
     performance.measure('db-load', 'db-open-start', 'db-open-end');
@@ -32,6 +33,7 @@ async function bootstrap(): Promise<void> {
     // Phase 3: Hydrate reactive store from local DB
     store.voiceStore.hydrate(voices as never[]);
     store.historyStore.hydrate(history as never[]);
+    store.scriptStore.hydrate(scriptHistory as never[]);
     console.log('[boot] Phase 3: Store hydrated');
   } catch (err) {
     console.warn('[boot] DB unavailable (browser mode), skipping hydration:', err);

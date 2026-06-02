@@ -3,19 +3,19 @@
  * Runs in renderer process via fetch (contextIsolation + sandbox: false allows this)
  */
 
-export const TTS_BASE_URL = 'http://192.168.1.246:8080';
+export const TTS_BASE_URL = "http://localhost:8080";
 
 export interface TTSParams {
   text: string;
-  format: 'wav' | 'mp3' | 'pcm' | 'opus';
+  format: "wav" | "mp3" | "pcm" | "opus";
   reference_id?: string;
-  latency: 'normal' | 'balanced';
+  latency: "normal" | "balanced";
   seed?: number;
   normalize: boolean;
   streaming: boolean;
   chunk_length: number;
   max_new_tokens?: number;
-  use_memory_cache: 'on' | 'off';
+  use_memory_cache: "on" | "off";
 }
 
 export interface VoiceListResponse {
@@ -29,7 +29,7 @@ export interface VoiceListResponse {
  */
 export async function listVoices(): Promise<string[]> {
   const res = await fetch(`${TTS_BASE_URL}/v1/references/list`, {
-    headers: { 'Accept': 'application/json' },
+    headers: { Accept: "application/json" },
   });
   if (!res.ok) throw new Error(`Failed to list voices: ${res.status}`);
   const data: VoiceListResponse = await res.json();
@@ -39,14 +39,18 @@ export async function listVoices(): Promise<string[]> {
 /**
  * Add a new reference voice (multipart upload)
  */
-export async function addVoice(id: string, audioFile: File, text: string): Promise<void> {
+export async function addVoice(
+  id: string,
+  audioFile: File,
+  text: string,
+): Promise<void> {
   const formData = new FormData();
-  formData.append('id', id);
-  formData.append('audio', audioFile);
-  formData.append('text', text);
+  formData.append("id", id);
+  formData.append("audio", audioFile);
+  formData.append("text", text);
 
   const res = await fetch(`${TTS_BASE_URL}/v1/references/add`, {
-    method: 'POST',
+    method: "POST",
     body: formData,
   });
   if (!res.ok) {
@@ -60,8 +64,8 @@ export async function addVoice(id: string, audioFile: File, text: string): Promi
  */
 export async function deleteVoice(referenceId: string): Promise<void> {
   const res = await fetch(`${TTS_BASE_URL}/v1/references/delete`, {
-    method: 'DELETE',
-    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ reference_id: referenceId }),
   });
   if (!res.ok) {
@@ -75,8 +79,8 @@ export async function deleteVoice(referenceId: string): Promise<void> {
  */
 export async function renameVoice(oldId: string, newId: string): Promise<void> {
   const res = await fetch(`${TTS_BASE_URL}/v1/references/update`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ old_reference_id: oldId, new_reference_id: newId }),
   });
   if (!res.ok) {
@@ -90,8 +94,8 @@ export async function renameVoice(oldId: string, newId: string): Promise<void> {
  */
 export async function generateTTS(params: TTSParams): Promise<ArrayBuffer> {
   const res = await fetch(`${TTS_BASE_URL}/v1/tts`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
   });
   if (!res.ok) {
