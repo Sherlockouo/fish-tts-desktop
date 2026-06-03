@@ -231,8 +231,10 @@ export function registerIpcHandlers(): void {
             role: 'system',
             content: [
               '你是专业中文配音剧本编辑。必须只输出 JSON。',
-              'JSON schema: {"roles":[{"name":"角色名","type":"character|narrator","description":"角色说明"}],"lines":[{"role":"角色名","text":"可直接配音的台词","emotion":"语气或情绪"}]}',
+              'JSON schema: {"roles":[{"name":"角色名","type":"character|narrator","description":"角色说明"}],"lines":[{"role":"角色名","text":"包含语气标记且可直接配音的台词","emotion":"该句语气标记摘要"}]}',
               '拆分成适合时间线配音的短句；保留旁白；不要输出 markdown。',
+              '如果一句话有情绪、音色、气声、笑声、停顿或表演方式，把标记直接放进 text 中受影响片段前，例如："今天天气真好！ [whisper] 你听见什么声音了吗？ [laughing tone] 真是太有趣了！"。',
+              'emotion 字段填写该句使用的语气标记摘要，例如 "whisper, laughing tone"；没有特殊语气时可以为空字符串。',
             ].join('\n'),
           },
           {
@@ -338,13 +340,16 @@ function normalizeScriptResult(value: unknown): GenerateScriptResult {
 
   const lines: ScriptLineResult[] = rawLines
     .filter(isRecord)
-    .map((line) => ({
-      id: asOptionalString(line.id),
-      role: asString(line.role, roles[0]?.name ?? '旁白'),
-      text: asString(line.text, ''),
-      emotion: asOptionalString(line.emotion),
-      voiceId: asOptionalString(line.voiceId),
-    }))
+    .map((line) => {
+      const text = asString(line.text, '');
+      return {
+        id: asOptionalString(line.id),
+        role: asString(line.role, roles[0]?.name ?? '旁白'),
+        text,
+        emotion: asOptionalString(line.emotion) || extractEmotionMarkers(text),
+        voiceId: asOptionalString(line.voiceId),
+      };
+    })
     .filter((line) => line.text.trim().length > 0);
 
   if (lines.length === 0) {
@@ -569,4 +574,11 @@ function asString(value: unknown, fallback: string): string {
 
 function asOptionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function extractEmotionMarkers(text: string): string | undefined {
+  const markers = Array.from(text.matchAll(/\[([^\]]+)\]/g))
+    .map((match) => match[1]?.trim())
+    .filter(Boolean);
+  return markers.length > 0 ? Array.from(new Set(markers)).join(', ') : undefined;
 }

@@ -3,7 +3,7 @@
  */
 import React, { useState, useRef } from 'react';
 import { observer } from 'mobx-react-lite';
-import { Button, Card, Chip, Input, ScrollShadow, Switch, Tooltip } from '@heroui/react';
+import { Button, Card, Chip, Input, ScrollShadow, Tooltip } from '@heroui/react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -349,14 +349,6 @@ const VoicePanel: React.FC<VoicePanelProps> = observer(({ collapsed = false, onT
             <Plus size={14} />
             New Voice
           </Button>
-          <div className="flex items-center gap-2">
-            {store.theme === 'light' ? <Sun size={14} className="text-muted" /> : <Moon size={14} className="text-muted" />}
-            <Switch
-              size="sm"
-              isSelected={store.theme === 'light'}
-              onChange={() => store.toggleTheme()}
-            />
-          </div>
         </div>
       )}
     </div>

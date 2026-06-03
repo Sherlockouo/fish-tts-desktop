@@ -15,11 +15,13 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.main.json --noEmit"
   },
   "dependencies": {
+    "@gsap/react": "^2.1.2",
     "@heroui/react": "^3.1.0",
     "better-sqlite3": "^11.0.0",
     "electron-store": "^8.2.0",
     "flexsearch": "^0.7.43",
     "framer-motion": "^12.40.0",
+    "gsap": "^3.15.0",
     "lucide-react": "^1.17.0",
     "mobx": "^6.12.0",
     "mobx-react-lite": "^4.1.1",

@@ -17,10 +17,13 @@ export interface TimelineClip {
   generatedDurationMs: number | null;
   audioFilename: string | null;
   audioUrl: string | null;
+  audioCacheKey?: string | null;
   status: TimelineClipStatus;
   error: string | null;
   generationRequestId: string | null;
   role?: string;
+  emotion?: string;
+  scriptOrder?: number;
 }
 
 export interface TimelineTrack {
@@ -33,33 +36,55 @@ export interface TimelineSnapshot {
   tracks: TimelineTrack[];
   clips: TimelineClip[];
   zoom: number;
+  snapEnabled?: boolean;
   playheadMs: number;
   selectedClipId: string | null;
+  selectedClipIds?: string[];
 }
 
 const MIN_CLIP_DURATION_MS = 500;
-const DEFAULT_GAP_MS = 0;
+const DEFAULT_GAP_MS = 200;
+const RIPPLE_CHAIN_MAX_GAP_MS = 600;
 const DEFAULT_CLIP_TEXT = '输入这一段需要配音的文字...';
 const SNAP_INTERVAL_MS = 250;
+const MIN_ZOOM = 0.001;
+const MAX_ZOOM = 4;
 
 export class TimelineStore {
   tracks: TimelineTrack[] = [{ id: 'track-1', name: 'Track 1', muted: false }];
   clips: TimelineClip[] = [];
   selectedClipId: string | null = null;
+  selectedClipIds: string[] = [];
   playheadMs = 0;
   isPreviewing = false;
   isExporting = false;
   zoom = 1;
   snapEnabled = true;
   error: string | null = null;
+  private undoStack: TimelineSnapshot[] = [];
+  private redoStack: TimelineSnapshot[] = [];
+  private isRestoringHistory = false;
+  private isSuppressingHistory = false;
+  private activeGenerationBatchCount = 0;
+  private hasGenerationBatchHistory = false;
+  private pendingGeneratedLayout = false;
 
   constructor(public rootStore: RootStore) {
     makeAutoObservable(this);
+    this.isSuppressingHistory = true;
     this.addClip();
+    this.isSuppressingHistory = false;
+    this.undoStack = [];
+    this.redoStack = [];
   }
 
   get selectedClip(): TimelineClip | null {
     return this.clips.find((clip) => clip.id === this.selectedClipId) ?? null;
+  }
+
+  get selectedClips(): TimelineClip[] {
+    const ids = new Set(this.selectedClipIds);
+    return this.clips.filter((clip) => ids.has(clip.id));
   }
 
   get timelineDurationMs(): number {
@@ -83,21 +108,27 @@ export class TimelineStore {
     return this.clips.filter((clip) => !mutedTrackIds.has(clip.trackId));
   }
 
+  get canUndo(): boolean {
+    return this.undoStack.length > 0;
+  }
+
+  get canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
   addClip(afterClipId?: string): void {
+    this.recordHistory();
     const afterClip = afterClipId
       ? this.clips.find((clip) => clip.id === afterClipId)
       : this.clips.at(-1);
     const targetTrackId = afterClip?.trackId ?? this.tracks[0]?.id ?? 'track-1';
-    const lastTrackClip = this.clips
-      .filter((clip) => clip.trackId === targetTrackId)
-      .sort((a, b) => (a.startMs + a.durationMs) - (b.startMs + b.durationMs))
-      .at(-1);
+    const lastGlobalEndMs = getLastClipEndMs(this.clips);
     const startMs = afterClip
       ? Math.max(
         afterClip.startMs + afterClip.durationMs + DEFAULT_GAP_MS,
-        lastTrackClip ? lastTrackClip.startMs + lastTrackClip.durationMs + DEFAULT_GAP_MS : 0,
+        lastGlobalEndMs + DEFAULT_GAP_MS,
       )
-      : 0;
+      : lastGlobalEndMs > 0 ? lastGlobalEndMs + DEFAULT_GAP_MS : 0;
     const clip: TimelineClip = {
       id: crypto.randomUUID(),
       trackId: targetTrackId,
@@ -108,13 +139,14 @@ export class TimelineStore {
       generatedDurationMs: null,
       audioFilename: null,
       audioUrl: null,
+      audioCacheKey: null,
       status: 'idle',
       error: null,
       generationRequestId: null,
     };
 
     this.clips.push(clip);
-    this.selectedClipId = clip.id;
+    this.setSelectedClips([clip.id]);
     this.persistTimelineDraft();
   }
 
@@ -122,14 +154,16 @@ export class TimelineStore {
     text: string,
     voiceId = '',
     afterClipId?: string,
-    metadata: { role?: string } = {},
+    metadata: { role?: string; emotion?: string } = {},
   ): void {
+    this.recordHistory();
     const afterClip = afterClipId
       ? this.clips.find((clip) => clip.id === afterClipId)
       : this.clips.at(-1);
+    const lastGlobalEndMs = getLastClipEndMs(this.clips);
     const startMs = afterClip
-      ? afterClip.startMs + afterClip.durationMs + DEFAULT_GAP_MS
-      : 0;
+      ? Math.max(afterClip.startMs + afterClip.durationMs + DEFAULT_GAP_MS, lastGlobalEndMs + DEFAULT_GAP_MS)
+      : lastGlobalEndMs > 0 ? lastGlobalEndMs + DEFAULT_GAP_MS : 0;
     const clip: TimelineClip = {
       id: crypto.randomUUID(),
       trackId: afterClip?.trackId ?? this.tracks[0]?.id ?? 'track-1',
@@ -140,34 +174,68 @@ export class TimelineStore {
       generatedDurationMs: null,
       audioFilename: null,
       audioUrl: null,
+      audioCacheKey: null,
       status: 'idle',
       error: null,
       generationRequestId: null,
       role: metadata.role,
+      emotion: metadata.emotion,
     };
 
     this.clips.push(clip);
-    this.selectedClipId = clip.id;
+    this.setSelectedClips([clip.id]);
     this.persistTimelineDraft();
   }
 
-  replaceWithScriptLines(lines: Array<{ id?: string; role?: string; text: string; voiceId?: string }>): void {
-    this.ensureDefaultTrack();
+  replaceWithScriptLines(lines: Array<{ id?: string; role?: string; text: string; emotion?: string; voiceId?: string }>): void {
+    this.recordHistory();
+    const usableLines = lines.filter((line) => line.text.trim());
+    const roleNames = Array.from(new Set(
+      usableLines.map((line) => normalizeRoleName(line.role)),
+    ));
+    this.tracks = (roleNames.length > 0 ? roleNames : ['旁白']).map((roleName) => ({
+      id: crypto.randomUUID(),
+      name: roleName,
+      muted: false,
+    }));
+    const trackIdByRole = new Map(this.tracks.map((track) => [track.name, track.id]));
     this.clips = [];
     this.selectedClipId = null;
-    for (const line of lines) {
-      if (line.text.trim()) {
-        this.addClipFromText(line.text.trim(), line.voiceId || '', undefined, {
-          role: line.role,
-        });
-      }
+    this.isSuppressingHistory = true;
+    let cursorMs = 0;
+    for (const [scriptOrder, line] of usableLines.entries()) {
+      const roleName = normalizeRoleName(line.role);
+      const durationMs = Math.max(1_800, Math.min(6_000, line.text.trim().length * 120));
+      const clip: TimelineClip = {
+        id: crypto.randomUUID(),
+        trackId: trackIdByRole.get(roleName) ?? this.tracks[0]?.id ?? 'track-1',
+        text: line.text.trim(),
+        voiceId: line.voiceId || '',
+        startMs: cursorMs,
+        durationMs,
+        generatedDurationMs: null,
+        audioFilename: null,
+        audioUrl: null,
+        audioCacheKey: null,
+        status: 'idle',
+        error: null,
+        generationRequestId: null,
+        role: roleName,
+        emotion: line.emotion?.trim() || undefined,
+        scriptOrder,
+      };
+      this.clips.push(clip);
+      cursorMs += durationMs + DEFAULT_GAP_MS;
     }
-    this.compactTrack(this.tracks[0]?.id ?? 'track-1');
+    this.isSuppressingHistory = false;
+    this.setSelectedClips(this.clips[0] ? [this.clips[0].id] : []);
+    this.repairGlobalOverlaps();
     this.playheadMs = 0;
     this.persistTimelineDraft();
   }
 
   addTrack(): void {
+    this.recordHistory();
     const track: TimelineTrack = {
       id: crypto.randomUUID(),
       name: `Track ${this.tracks.length + 1}`,
@@ -180,6 +248,7 @@ export class TimelineStore {
   renameTrack(id: string, name: string): void {
     const track = this.tracks.find((item) => item.id === id);
     if (!track) return;
+    this.recordHistory();
     track.name = name.trim() || track.name;
     this.persistTimelineDraft();
   }
@@ -187,15 +256,14 @@ export class TimelineStore {
   toggleTrackMute(id: string): void {
     const track = this.tracks.find((item) => item.id === id);
     if (!track) return;
+    this.recordHistory();
     track.muted = !track.muted;
     this.persistTimelineDraft();
   }
 
-  applyVoiceToScriptRole(lines: Array<{ id?: string; role: string; text: string }>, role: string, voiceId: string): void {
-    for (const [index, line] of lines.entries()) {
-      if (line.role !== role) continue;
-      const clip = this.clips[index];
-      if (!clip) continue;
+  applyVoiceToScriptRole(_lines: Array<{ id?: string; role: string; text: string }>, role: string, voiceId: string): void {
+    for (const clip of this.clips) {
+      if (clip.role !== role) continue;
       this.updateClipVoice(clip.id, voiceId);
     }
   }
@@ -203,17 +271,36 @@ export class TimelineStore {
   removeClip(id: string): void {
     const index = this.clips.findIndex((clip) => clip.id === id);
     if (index === -1) return;
-    const trackId = this.clips[index].trackId;
+    const removedClip = this.clips[index];
+    this.recordHistory();
     this.clips.splice(index, 1);
-    this.compactTrack(trackId);
-    if (this.selectedClipId === id) {
-      this.selectedClipId = this.clips[index]?.id ?? this.clips[index - 1]?.id ?? null;
+    this.rippleGlobalAfterRemoval(removedClip);
+    if (this.selectedClipIds.includes(id)) {
+      this.setSelectedClips([this.clips[index]?.id ?? this.clips[index - 1]?.id ?? ''].filter(Boolean));
     }
     this.persistTimelineDraft();
   }
 
   selectClip(id: string): void {
-    this.selectedClipId = id;
+    this.setSelectedClips([id]);
+  }
+
+  toggleClipSelection(id: string): void {
+    if (!this.clips.some((clip) => clip.id === id)) return;
+    if (this.selectedClipIds.includes(id)) {
+      const nextIds = this.selectedClipIds.filter((clipId) => clipId !== id);
+      this.setSelectedClips(nextIds.length > 0 ? nextIds : [id]);
+    } else {
+      this.setSelectedClips([...this.selectedClipIds, id]);
+    }
+  }
+
+  setSelectedClips(ids: string[]): void {
+    const validIds = ids.filter((id, index) => (
+      ids.indexOf(id) === index && this.clips.some((clip) => clip.id === id)
+    ));
+    this.selectedClipIds = validIds;
+    this.selectedClipId = validIds.at(-1) ?? null;
   }
 
   setPlayhead(ms: number): void {
@@ -225,11 +312,12 @@ export class TimelineStore {
   }
 
   toggleSnap(): void {
+    this.recordHistory();
     this.snapEnabled = !this.snapEnabled;
   }
 
   setZoom(zoom: number): void {
-    this.zoom = Math.max(0.35, Math.min(4, Math.round(zoom * 100) / 100));
+    this.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(zoom * 1_000) / 1_000));
   }
 
   zoomIn(): void {
@@ -248,9 +336,11 @@ export class TimelineStore {
   updateClipText(id: string, text: string): void {
     const clip = this.clips.find((item) => item.id === id);
     if (!clip) return;
+    this.recordHistory();
     clip.text = text;
     clip.audioFilename = null;
     clip.audioUrl = null;
+    clip.audioCacheKey = null;
     clip.generatedDurationMs = null;
     clip.status = 'idle';
     clip.error = null;
@@ -261,9 +351,11 @@ export class TimelineStore {
   updateClipVoice(id: string, voiceId: string): void {
     const clip = this.clips.find((item) => item.id === id);
     if (!clip) return;
+    this.recordHistory();
     clip.voiceId = voiceId;
     clip.audioFilename = null;
     clip.audioUrl = null;
+    clip.audioCacheKey = null;
     clip.generatedDurationMs = null;
     clip.status = 'idle';
     clip.error = null;
@@ -274,16 +366,56 @@ export class TimelineStore {
   moveClip(id: string, startMs: number, trackId?: string): void {
     const clip = this.clips.find((item) => item.id === id);
     if (!clip) return;
-    clip.startMs = this.snapMs(startMs, 50);
-    if (trackId && this.tracks.some((track) => track.id === trackId)) {
-      clip.trackId = trackId;
+    this.recordHistory();
+    const originalTrackId = clip.trackId;
+    const targetTrackId = trackId && this.tracks.some((track) => track.id === trackId)
+      ? trackId
+      : clip.trackId;
+    const targetStartMs = this.snapMs(startMs, 50);
+    const targetTrackClips = this.clips
+      .filter((item) => item.trackId === targetTrackId && item.id !== id)
+      .sort((a, b) => a.startMs - b.startMs);
+    const insertIndex = targetTrackClips.findIndex((item) => (
+      targetStartMs < item.startMs + item.durationMs / 2
+    ));
+    const orderedTrackClips = [...targetTrackClips];
+
+    clip.trackId = targetTrackId;
+    orderedTrackClips.splice(
+      insertIndex === -1 ? orderedTrackClips.length : insertIndex,
+      0,
+      clip,
+    );
+
+    if (originalTrackId !== targetTrackId) {
+      this.rippleTrackFromPosition(originalTrackId, clip.startMs);
     }
+    this.reflowTrack(targetTrackId, orderedTrackClips, {
+      anchorClipId: clip.id,
+      anchorStartMs: targetStartMs,
+    });
+    this.repairGlobalOverlaps();
+    this.setSelectedClips([clip.id]);
+    this.persistTimelineDraft();
+  }
+
+  moveSelectedClips(deltaMs: number): void {
+    const selectedClips = this.selectedClips;
+    if (selectedClips.length === 0) return;
+    this.recordHistory();
+    const minStartMs = Math.min(...selectedClips.map((clip) => clip.startMs));
+    const safeDeltaMs = Math.max(deltaMs, -minStartMs);
+    for (const clip of selectedClips) {
+      clip.startMs = Math.max(0, Math.round(clip.startMs + safeDeltaMs));
+    }
+    this.repairGlobalOverlaps(this.isContiguousSelection(this.selectedClipIds) ? this.selectedClipIds : []);
     this.persistTimelineDraft();
   }
 
   resizeClip(id: string, durationMs: number): void {
     const clip = this.clips.find((item) => item.id === id);
     if (!clip) return;
+    this.recordHistory();
     clip.durationMs = Math.max(MIN_CLIP_DURATION_MS, this.snapMs(durationMs, 50));
     this.persistTimelineDraft();
   }
@@ -299,6 +431,7 @@ export class TimelineStore {
   fitClipToGeneratedDuration(id: string): void {
     const clip = this.clips.find((item) => item.id === id);
     if (!clip?.generatedDurationMs) return;
+    this.recordHistory();
     clip.durationMs = Math.max(MIN_CLIP_DURATION_MS, roundDurationUp(clip.generatedDurationMs));
     this.rippleFrom(id);
     this.persistTimelineDraft();
@@ -307,7 +440,7 @@ export class TimelineStore {
   rippleFrom(id: string): void {
     const clip = this.clips.find((item) => item.id === id);
     if (!clip) return;
-    this.compactTrack(clip.trackId);
+    this.rippleGlobalFromClip(clip);
     this.persistTimelineDraft();
   }
 
@@ -316,12 +449,32 @@ export class TimelineStore {
       tracks: this.tracks.map((track) => ({ ...track })),
       clips: this.clips.map((clip) => ({ ...clip })),
       zoom: this.zoom,
+      snapEnabled: this.snapEnabled,
       playheadMs: this.playheadMs,
       selectedClipId: this.selectedClipId,
+      selectedClipIds: [...this.selectedClipIds],
     };
   }
 
   restoreSnapshot(snapshot: TimelineSnapshot): void {
+    this.applySnapshot(snapshot, true);
+  }
+
+  undo(): void {
+    const snapshot = this.undoStack.pop();
+    if (!snapshot) return;
+    this.redoStack.push(this.toSnapshot());
+    this.restoreHistorySnapshot(snapshot);
+  }
+
+  redo(): void {
+    const snapshot = this.redoStack.pop();
+    if (!snapshot) return;
+    this.undoStack.push(this.toSnapshot());
+    this.restoreHistorySnapshot(snapshot);
+  }
+
+  private applySnapshot(snapshot: TimelineSnapshot, compactOverlaps: boolean): void {
     this.tracks = snapshot.tracks.length > 0
       ? snapshot.tracks.map((track) => ({ ...track }))
       : [{ id: 'track-1', name: 'Track 1', muted: false }];
@@ -333,36 +486,216 @@ export class TimelineStore {
         ...clip,
         durationMs: correctedDurationMs,
         audioUrl: clip.audioFilename ? `app-audio://${clip.audioFilename}` : null,
+        audioCacheKey: clip.audioCacheKey ?? null,
         generationRequestId: null,
       };
     });
     this.zoom = snapshot.zoom || 1;
+    this.snapEnabled = snapshot.snapEnabled ?? true;
     this.playheadMs = snapshot.playheadMs || 0;
     this.selectedClipId = snapshot.selectedClipId && this.clips.some((clip) => clip.id === snapshot.selectedClipId)
       ? snapshot.selectedClipId
       : this.clips[0]?.id ?? null;
+    this.selectedClipIds = (snapshot.selectedClipIds ?? [this.selectedClipId])
+      .filter((id): id is string => Boolean(id) && this.clips.some((clip) => clip.id === id));
+    if (this.selectedClipId && !this.selectedClipIds.includes(this.selectedClipId)) {
+      this.selectedClipIds.push(this.selectedClipId);
+    }
+    if (compactOverlaps) {
+      this.repairGlobalOverlaps();
+    }
   }
 
   private persistTimelineDraft(): void {
     this.rootStore.scriptStore?.saveTimelineSnapshot();
   }
 
-  private compactTrack(trackId: string): void {
-    const trackClips = this.clips
+  private recordHistory(): void {
+    if (this.isRestoringHistory || this.isSuppressingHistory) return;
+    this.undoStack.push(this.toSnapshot());
+    if (this.undoStack.length > 100) {
+      this.undoStack.shift();
+    }
+    this.redoStack = [];
+  }
+
+  private recordGenerationHistory(): void {
+    if (this.activeGenerationBatchCount === 0) {
+      this.recordHistory();
+      return;
+    }
+    if (this.hasGenerationBatchHistory || this.isRestoringHistory || this.isSuppressingHistory) return;
+    this.recordHistory();
+    this.hasGenerationBatchHistory = true;
+  }
+
+  private flushPendingGeneratedLayout(): void {
+    if (!this.pendingGeneratedLayout) {
+      this.hasGenerationBatchHistory = false;
+      return;
+    }
+    this.reflowAllClipsLinear();
+    this.pendingGeneratedLayout = false;
+    this.hasGenerationBatchHistory = false;
+    this.persistTimelineDraft();
+  }
+
+  private restoreHistorySnapshot(snapshot: TimelineSnapshot): void {
+    this.isRestoringHistory = true;
+    this.applySnapshot(snapshot, false);
+    this.isRestoringHistory = false;
+    this.persistTimelineDraft();
+  }
+
+  private repairGlobalOverlaps(groupClipIds: string[] = []): void {
+    const groupIds = new Set(groupClipIds);
+    const groupClips = this.clips.filter((clip) => groupIds.has(clip.id));
+    if (groupClips.length > 1) {
+      const groupStartMs = Math.min(...groupClips.map((clip) => clip.startMs));
+      const groupEndMs = Math.max(...groupClips.map((clip) => clip.startMs + clip.durationMs));
+      const items = [
+        ...this.clips
+          .filter((clip) => !groupIds.has(clip.id))
+          .map((clip, clipIndex) => ({ type: 'clip' as const, clip, clipIndex, startMs: clip.startMs, endMs: clip.startMs + clip.durationMs })),
+        { type: 'group' as const, clipIndex: -1, startMs: groupStartMs, endMs: groupEndMs },
+      ].sort((a, b) => a.startMs - b.startMs || a.clipIndex - b.clipIndex);
+      let cursorMs = 0;
+      for (const item of items) {
+        if (item.type === 'group') {
+          const shiftMs = Math.max(0, cursorMs - item.startMs);
+          if (shiftMs > 0) {
+            for (const clip of groupClips) {
+              clip.startMs += shiftMs;
+            }
+          }
+          cursorMs = item.endMs + shiftMs + DEFAULT_GAP_MS;
+        } else {
+          item.clip.startMs = Math.max(item.clip.startMs, cursorMs);
+          cursorMs = item.clip.startMs + item.clip.durationMs + DEFAULT_GAP_MS;
+        }
+      }
+      return;
+    }
+
+    const orderedClips = this.clips
       .map((clip, clipIndex) => ({ clip, clipIndex }))
-      .filter(({ clip }) => clip.trackId === trackId)
-      .sort((a, b) => a.clip.startMs - b.clip.startMs || a.clipIndex - b.clipIndex);
-    if (trackClips.length === 0) return;
-    trackClips[0].clip.startMs = 0;
-    for (let cursor = 1; cursor < trackClips.length; cursor += 1) {
-      const previousClip = trackClips[cursor - 1].clip;
-      trackClips[cursor].clip.startMs = previousClip.startMs + previousClip.durationMs + DEFAULT_GAP_MS;
+      .sort((a, b) => a.clip.startMs - b.clip.startMs || a.clipIndex - b.clipIndex)
+      .map(({ clip }) => clip);
+    let cursorMs = 0;
+    for (const clip of orderedClips) {
+      clip.startMs = Math.max(clip.startMs, cursorMs);
+      cursorMs = clip.startMs + clip.durationMs + DEFAULT_GAP_MS;
     }
   }
 
-  private ensureDefaultTrack(): void {
-    if (this.tracks.length === 0) {
-      this.tracks.push({ id: 'track-1', name: 'Track 1', muted: false });
+  private reflowTrack(
+    trackId: string,
+    orderedClips: TimelineClip[],
+    anchor?: { anchorClipId: string; anchorStartMs: number },
+  ): void {
+    let cursorMs = 0;
+    orderedClips
+      .filter((clip) => clip.trackId === trackId)
+      .forEach((clip) => {
+        const preferredStartMs = anchor
+          ? (anchor.anchorClipId === clip.id ? anchor.anchorStartMs : clip.startMs)
+          : cursorMs;
+        clip.startMs = Math.max(cursorMs, preferredStartMs);
+        cursorMs += clip.durationMs + DEFAULT_GAP_MS;
+      });
+  }
+
+  private rippleGlobalFromClip(anchorClip: TimelineClip): void {
+    const orderedClips = this.clips
+      .map((clip, clipIndex) => ({ clip, clipIndex }))
+      .sort((a, b) => a.clip.startMs - b.clip.startMs || a.clipIndex - b.clipIndex)
+      .map(({ clip }) => clip);
+    let cursorMs = 0;
+    let hasReachedAnchor = false;
+
+    for (const clip of orderedClips) {
+      if (clip.id === anchorClip.id) {
+        clip.startMs = Math.max(cursorMs, clip.startMs);
+        cursorMs = clip.startMs + clip.durationMs + DEFAULT_GAP_MS;
+        hasReachedAnchor = true;
+      } else if (hasReachedAnchor) {
+        clip.startMs = cursorMs;
+        cursorMs = clip.startMs + clip.durationMs + DEFAULT_GAP_MS;
+      } else {
+        clip.startMs = Math.max(cursorMs, clip.startMs);
+        cursorMs = clip.startMs + clip.durationMs + DEFAULT_GAP_MS;
+      }
+    }
+  }
+
+  private rippleGlobalAfterRemoval(removedClip: TimelineClip): void {
+    const orderedClips = this.clips
+      .map((clip, clipIndex) => ({ clip, clipIndex }))
+      .sort((a, b) => a.clip.startMs - b.clip.startMs || a.clipIndex - b.clipIndex)
+      .map(({ clip }) => clip);
+    let cursorMs = 0;
+    let hasPassedRemoval = false;
+
+    for (const clip of orderedClips) {
+      if (!hasPassedRemoval && clip.startMs >= removedClip.startMs) {
+        cursorMs = removedClip.startMs;
+        hasPassedRemoval = true;
+      }
+      if (hasPassedRemoval) {
+        clip.startMs = cursorMs;
+      } else {
+        clip.startMs = Math.max(cursorMs, clip.startMs);
+      }
+      cursorMs = clip.startMs + clip.durationMs + DEFAULT_GAP_MS;
+    }
+  }
+
+  private reflowAllClipsLinear(): void {
+    const orderedClips = this.clips
+      .map((clip, clipIndex) => ({ clip, clipIndex }))
+      .sort((a, b) => a.clip.startMs - b.clip.startMs || a.clipIndex - b.clipIndex)
+      .map(({ clip }) => clip);
+    let cursorMs = 0;
+    for (const clip of orderedClips) {
+      clip.startMs = cursorMs;
+      cursorMs += clip.durationMs + DEFAULT_GAP_MS;
+    }
+  }
+
+  private isContiguousSelection(selectedClipIds: string[]): boolean {
+    if (selectedClipIds.length <= 1) return false;
+    const selectedIds = new Set(selectedClipIds);
+    const orderedClips = this.clips
+      .map((clip, clipIndex) => ({ clip, clipIndex }))
+      .sort((a, b) => a.clip.startMs - b.clip.startMs || a.clipIndex - b.clipIndex)
+      .map(({ clip }) => clip);
+    const selectedIndexes = orderedClips
+      .map((clip, index) => (selectedIds.has(clip.id) ? index : -1))
+      .filter((index) => index !== -1);
+    if (selectedIndexes.length !== selectedIds.size) return false;
+    const minIndex = Math.min(...selectedIndexes);
+    const maxIndex = Math.max(...selectedIndexes);
+    return maxIndex - minIndex + 1 === selectedIndexes.length;
+  }
+
+  private rippleTrackFromPosition(trackId: string, startMs: number): void {
+    const trackClips = this.clips
+      .map((clip, clipIndex) => ({ clip, clipIndex }))
+      .filter(({ clip }) => clip.trackId === trackId && clip.startMs >= startMs)
+      .sort((a, b) => a.clip.startMs - b.clip.startMs || a.clipIndex - b.clipIndex)
+      .map(({ clip }) => clip);
+    let cursorMs = startMs;
+    let shouldRippleTail = true;
+
+    for (const clip of trackClips) {
+      const gapMs = clip.startMs - cursorMs;
+      if (shouldRippleTail && gapMs <= RIPPLE_CHAIN_MAX_GAP_MS) {
+        clip.startMs = cursorMs;
+      } else {
+        shouldRippleTail = false;
+        clip.startMs = Math.max(clip.startMs, cursorMs);
+      }
+      cursorMs = clip.startMs + clip.durationMs + DEFAULT_GAP_MS;
     }
   }
 
@@ -370,19 +703,11 @@ export class TimelineStore {
     const clip = this.clips.find((item) => item.id === id);
     if (!clip || !clip.text.trim() || clip.status === 'generating') return;
 
-    clip.status = 'generating';
-    clip.error = null;
-    this.error = null;
-    const requestId = crypto.randomUUID();
-    const requestText = clip.text;
-    const requestVoiceId = clip.voiceId;
-    clip.generationRequestId = requestId;
-
     const playground = this.rootStore.playgroundStore;
     const params: TTSParams = {
-      text: requestText,
+      text: clip.text,
       format: 'wav',
-      reference_id: requestVoiceId || undefined,
+      reference_id: clip.voiceId || undefined,
       latency: playground.latency,
       seed: playground.seed,
       normalize: playground.normalize,
@@ -391,6 +716,18 @@ export class TimelineStore {
       max_new_tokens: playground.maxNewTokens,
       use_memory_cache: playground.useMemoryCache,
     };
+    const cacheKey = createAudioCacheKey(params);
+    if (clip.status === 'ready' && clip.audioFilename && clip.audioCacheKey === cacheKey) {
+      return;
+    }
+
+    clip.status = 'generating';
+    clip.error = null;
+    this.error = null;
+    const requestId = crypto.randomUUID();
+    const requestText = clip.text;
+    const requestVoiceId = clip.voiceId;
+    clip.generationRequestId = requestId;
 
     try {
       const audioBuffer = await generateTTS(params);
@@ -412,14 +749,18 @@ export class TimelineStore {
         ) {
           return;
         }
+        this.recordGenerationHistory();
         clip.audioFilename = filename;
         clip.audioUrl = `app-audio://${filename}`;
+        clip.audioCacheKey = cacheKey;
         clip.generatedDurationMs = Math.max(MIN_CLIP_DURATION_MS, Math.round(durationMs));
         clip.durationMs = Math.max(MIN_CLIP_DURATION_MS, roundDurationUp(durationMs));
         clip.status = 'ready';
         clip.generationRequestId = null;
-        this.rippleFrom(clip.id);
-        this.persistTimelineDraft();
+        this.pendingGeneratedLayout = true;
+        if (this.activeGenerationBatchCount === 0) {
+          this.flushPendingGeneratedLayout();
+        }
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Generation failed';
@@ -440,9 +781,19 @@ export class TimelineStore {
   }
 
   async generateClips(clips: TimelineClip[]): Promise<void> {
-    for (const clip of clips) {
-      if (clip.text.trim()) {
-        await this.generateClip(clip.id);
+    this.activeGenerationBatchCount += 1;
+    try {
+      for (const clip of clips) {
+        if (clip.text.trim()) {
+          await this.generateClip(clip.id);
+        }
+      }
+    } finally {
+      this.activeGenerationBatchCount = Math.max(0, this.activeGenerationBatchCount - 1);
+      if (this.activeGenerationBatchCount === 0) {
+        runInAction(() => {
+          this.flushPendingGeneratedLayout();
+        });
       }
     }
   }
@@ -453,12 +804,7 @@ export class TimelineStore {
     this.error = null;
 
     try {
-      const clipsNeedingAudio = this.audibleClips.some(
-        (clip) => clip.text.trim() && clip.status !== 'ready',
-      );
-      if (clipsNeedingAudio) {
-        await this.generateClips(this.audibleClips);
-      }
+      await this.generateClips(this.audibleClips);
 
       const incompleteClip = this.audibleClips.find((clip) => clip.text.trim() && clip.status !== 'ready');
       if (incompleteClip) {
@@ -530,6 +876,50 @@ export class TimelineStore {
     }
   }
 
+  async exportClips(): Promise<void> {
+    if (this.clips.length === 0 || this.isExporting) return;
+    this.isExporting = true;
+    this.error = null;
+
+    try {
+      const dir = await window.api.pickExportDir();
+      if (!dir) return;
+
+      const clipsToExport = [...this.clips]
+        .filter((clip) => clip.text.trim())
+        .sort((a, b) => a.startMs - b.startMs || this.tracks.findIndex((track) => track.id === a.trackId) - this.tracks.findIndex((track) => track.id === b.trackId));
+      await this.generateClips(clipsToExport);
+
+      const incompleteClip = clipsToExport.find((clip) => clip.status !== 'ready' || !clip.audioFilename);
+      if (incompleteClip) {
+        throw new Error(incompleteClip.error || 'Generate every clip before batch export');
+      }
+
+      const roleCounts = new Map<string, number>();
+      for (const clip of clipsToExport) {
+        if (!clip.audioFilename) continue;
+        const roleName = sanitizeFilename(clip.role || this.tracks.find((track) => track.id === clip.trackId)?.name || 'clip');
+        const nextCount = (roleCounts.get(roleName) ?? 0) + 1;
+        roleCounts.set(roleName, nextCount);
+        const exportName = `${roleName}-${String(nextCount).padStart(2, '0')}.wav`;
+        const renderedBytes = await renderTimelineToWav([{ ...clip, startMs: 0, audioFilename: clip.audioFilename }]);
+        const filename = await window.api.saveAudio(renderedBytes, 'wav');
+        await window.api.exportAudioAs(filename, dir, exportName);
+      }
+
+      this.rootStore.showToast(`Exported ${clipsToExport.length} clip audio files`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Clip batch export failed';
+      runInAction(() => {
+        this.error = message;
+      });
+    } finally {
+      runInAction(() => {
+        this.isExporting = false;
+      });
+    }
+  }
+
   async exportClip(id: string): Promise<void> {
     const clip = this.clips.find((item) => item.id === id);
     if (!clip || this.isExporting) return;
@@ -537,9 +927,7 @@ export class TimelineStore {
     this.error = null;
 
     try {
-      if (clip.text.trim() && clip.status !== 'ready') {
-        await this.generateClip(clip.id);
-      }
+      await this.generateClip(clip.id);
       if (!clip.audioFilename) {
         throw new Error('Generate this clip before export');
       }
@@ -564,8 +952,31 @@ export class TimelineStore {
 }
 
 function sanitizeFilename(value: string): string {
-  const normalized = value.replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, ' ').trim();
+  const normalized = value.replace(/[\\/:*?"<>|.]+/g, '-').replace(/\s+/g, ' ').trim();
   return (normalized || 'audio').slice(0, 80);
+}
+
+function getLastClipEndMs(clips: TimelineClip[]): number {
+  return clips.reduce((maxEndMs, clip) => Math.max(maxEndMs, clip.startMs + clip.durationMs), 0);
+}
+
+function createAudioCacheKey(params: TTSParams): string {
+  return JSON.stringify({
+    text: params.text,
+    referenceId: params.reference_id || '',
+    latency: params.latency,
+    seed: params.seed ?? null,
+    normalize: params.normalize,
+    streaming: params.streaming,
+    chunkLength: params.chunk_length,
+    maxNewTokens: params.max_new_tokens ?? null,
+    useMemoryCache: params.use_memory_cache,
+    format: params.format,
+  });
+}
+
+function normalizeRoleName(role: string | undefined): string {
+  return role?.trim() || '旁白';
 }
 
 function roundDurationUp(durationMs: number, stepMs = 50): number {

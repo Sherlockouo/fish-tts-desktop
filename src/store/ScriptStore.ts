@@ -228,6 +228,13 @@ export class ScriptStore {
     this.scheduleSave();
   }
 
+  updateLineEmotion(id: string, emotion: string): void {
+    const line = this.lines.find((item) => item.id === id);
+    if (!line) return;
+    line.emotion = emotion.trim() || undefined;
+    this.scheduleSave();
+  }
+
   updateRoleVoice(roleName: string, voiceId: string): void {
     const role = this.roles.find((item) => item.name === roleName);
     if (!role) return;

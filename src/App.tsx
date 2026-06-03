@@ -1,9 +1,11 @@
 /**
  * App Root — TTS Workshop navigation shell
  */
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, lazy, useRef } from 'react';
 import { observer } from 'mobx-react-lite';
 import { Button, Spinner } from '@heroui/react';
+import { gsap } from 'gsap';
+import { useGSAP } from '@gsap/react';
 import {
   History,
   Mic2,
@@ -11,6 +13,8 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useStore, type AppPage } from './store';
+
+gsap.registerPlugin(useGSAP);
 
 // Lazy load heavy views
 const HistoryPanel = lazy(() => import('./views/HistoryPanel'));
@@ -27,10 +31,32 @@ const LoadingFallback = () => (
 
 const App: React.FC = observer(() => {
   const store = useStore();
+  const shellRef = useRef<HTMLDivElement>(null);
+
+  useGSAP(() => {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    gsap.from('.tts-shell-card', {
+      autoAlpha: 0,
+      y: 10,
+      scale: 0.992,
+      duration: 0.42,
+      ease: 'power2.out',
+      clearProps: 'transform,visibility,opacity',
+    });
+    gsap.from('.tts-nav-item', {
+      autoAlpha: 0,
+      x: -8,
+      duration: 0.32,
+      stagger: 0.045,
+      ease: 'power2.out',
+      clearProps: 'transform,visibility,opacity',
+      delay: 0.08,
+    });
+  }, { scope: shellRef });
 
   return (
-    <div className="h-screen overflow-hidden bg-background p-2 text-foreground">
-      <div className="tts-shell-card flex h-full overflow-hidden rounded-[28px]">
+    <div ref={shellRef} className="h-screen overflow-hidden bg-background p-2 text-foreground">
+      <div className="tts-shell-card flex  overflow-hidden rounded-[12px] h-full">
         <aside className="flex w-56 shrink-0 flex-col border-r border-separator/80 bg-surface/90 px-3 pb-4 pt-10 drag-region">
           <div className="no-drag-region px-2 pb-5">
             <div className="text-lg font-bold tracking-tight">TTS Workshop</div>
@@ -78,7 +104,7 @@ const NavButton: React.FC<{
   return (
     <Button
       variant={active ? 'primary' : 'ghost'}
-      className="w-full justify-start"
+      className="tts-nav-item w-full justify-start rounded-[12px]"
       onPress={() => store.setActivePage(page)}
     >
       {icon}

@@ -11,8 +11,10 @@ import {
   Pause,
   Play,
   Plus,
+  Redo2,
   Square,
   Trash2,
+  Undo2,
   Volume2,
   VolumeX,
   Wand2,
@@ -31,17 +33,43 @@ const TRACK_GAP = 18;
 const HANDLE_WIDTH = 10;
 const CLIP_EDITOR_WIDTH = 480;
 const TRACK_HEADER_WIDTH = 152;
+const TIMELINE_RIGHT_PADDING = 420;
+const LONG_PRESS_DRAG_MS = 220;
+const DRAG_START_THRESHOLD_PX = 5;
+const TIMELINE_GAP_MS = 200;
 
 type DragState =
+  | {
+      type: 'pending';
+      clipId: string;
+      edge: 'body' | 'end';
+      pointerStartX: number;
+      pointerStartY: number;
+      clipStartMs: number;
+      clipDurationMs: number;
+      selectedClipIds: string[];
+      groupStartMs: Record<string, number>;
+      usedSelectionModifier: boolean;
+    }
   | {
       type: 'move' | 'resize';
       clipId: string;
       pointerStartX: number;
+      pointerStartY: number;
       clipStartMs: number;
       clipDurationMs: number;
+      selectedClipIds: string[];
+      groupStartMs: Record<string, number>;
     }
   | {
       type: 'seek';
+    }
+  | {
+      type: 'marquee';
+      startX: number;
+      startY: number;
+      currentX: number;
+      currentY: number;
     }
   | null;
 
@@ -52,11 +80,29 @@ interface DragPreview {
   durationMs: number;
   trackId?: string;
   snapped: boolean;
+  deltaMs?: number;
+  group?: ClipLayoutPreview[];
+}
+
+interface ClipLayoutPreview {
+  clipId: string;
+  trackId: string;
+  startMs: number;
+  durationMs: number;
+  isDragged: boolean;
+}
+
+interface MarqueeSelection {
+  startX: number;
+  startY: number;
+  currentX: number;
+  currentY: number;
 }
 
 const TimelineComposer: React.FC = observer(() => {
   const store = useStore();
   const { timelineStore } = store;
+  const currentTheme = store.theme;
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const timelineScrollRef = useRef<HTMLDivElement>(null);
   const audioRefsRef = useRef<Set<HTMLAudioElement>>(new Set());
@@ -65,19 +111,27 @@ const TimelineComposer: React.FC = observer(() => {
   const playbackStartMsRef = useRef(0);
   const playbackTokenRef = useRef(0);
   const dragRef = useRef<DragState>(null);
+  const dragPreviewRef = useRef<DragPreview | null>(null);
+  const dragStartTimerRef = useRef<number | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
   const editorRef = useRef<HTMLDivElement>(null);
   const hoverCloseTimerRef = useRef<number | null>(null);
   const [hoveredClipId, setHoveredClipId] = useState<string | null>(null);
   const [activeEditorClipId, setActiveEditorClipId] = useState<string | null>(null);
   const [dragPreview, setDragPreview] = useState<DragPreview | null>(null);
+  const [marqueeSelection, setMarqueeSelection] = useState<MarqueeSelection | null>(null);
+  const [viewport, setViewport] = useState({ left: 0, width: 900 });
 
   const tracks = timelineStore.activeTracks;
   const pixelsPerMs = BASE_PIXELS_PER_MS * timelineStore.zoom;
-  const editorClipId = activeEditorClipId ?? hoveredClipId;
+  const editorClipId = activeEditorClipId;
   const editorClip = editorClipId
     ? timelineStore.clips.find((clip) => clip.id === editorClipId) ?? null
     : null;
-  const baseCanvasWidth = Math.max(900, Math.ceil(timelineStore.timelineDurationMs * pixelsPerMs));
+  const baseCanvasWidth = Math.max(
+    900,
+    Math.ceil(timelineStore.timelineDurationMs * pixelsPerMs) + TIMELINE_RIGHT_PADDING,
+  );
   const editorRequiredWidth = editorClip
     ? Math.ceil((editorClip.startMs + editorClip.durationMs) * pixelsPerMs) + CLIP_EDITOR_WIDTH + 24
     : 0;
@@ -105,10 +159,14 @@ const TimelineComposer: React.FC = observer(() => {
     ? getClipEditorStyle(editorClip, tracks, pixelsPerMs, canvasWidth)
     : null;
 
-  const setZoomWithAnchor = (zoom: number): void => {
+  const setZoomWithAnchor = (zoom: number, anchorClientX?: number): void => {
     const scrollElement = timelineScrollRef.current;
+    const scrollRect = scrollElement?.getBoundingClientRect();
+    const anchorX = scrollElement && scrollRect && anchorClientX != null
+      ? anchorClientX - scrollRect.left
+      : (scrollElement?.clientWidth ?? 0) / 2;
     const anchorMs = scrollElement
-      ? (scrollElement.scrollLeft + scrollElement.clientWidth / 2) / pixelsPerMs
+      ? (scrollElement.scrollLeft + anchorX) / pixelsPerMs
       : timelineStore.playheadMs;
 
     timelineStore.setZoom(zoom);
@@ -118,8 +176,18 @@ const TimelineComposer: React.FC = observer(() => {
       const nextPixelsPerMs = BASE_PIXELS_PER_MS * timelineStore.zoom;
       scrollElement.scrollLeft = Math.max(
         0,
-        anchorMs * nextPixelsPerMs - scrollElement.clientWidth / 2,
+        anchorMs * nextPixelsPerMs - anchorX,
       );
+    });
+  };
+
+  const fitTimelineToViewport = (): void => {
+    const scrollElement = timelineScrollRef.current;
+    const availableWidth = Math.max(320, scrollElement?.clientWidth ?? 900) - 160;
+    const fitZoom = availableWidth / (Math.max(1, timelineStore.timelineDurationMs) * BASE_PIXELS_PER_MS);
+    timelineStore.setZoom(fitZoom);
+    window.requestAnimationFrame(() => {
+      if (scrollElement) scrollElement.scrollLeft = 0;
     });
   };
 
@@ -178,36 +246,60 @@ const TimelineComposer: React.FC = observer(() => {
   }, [canvasHeight, canvasWidth]);
 
   useEffect(() => {
+    const updateViewport = (): void => {
+      const scrollElement = timelineScrollRef.current;
+      if (!scrollElement) return;
+      setViewport({
+        left: scrollElement.scrollLeft,
+        width: scrollElement.clientWidth,
+      });
+    };
+    updateViewport();
+    window.addEventListener('resize', updateViewport);
+    return () => window.removeEventListener('resize', updateViewport);
+  }, []);
+
+  useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ratio = window.devicePixelRatio || 1;
     const context = canvas.getContext('2d');
     if (!context) return;
 
-    context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    drawTimeline(
-      context,
-      timelineStore.clips,
-      timelineStore.selectedClipId,
-      timelineStore.playheadMs,
-      hoveredClipId,
-      dragPreview,
-      tracks,
-      pixelsPerMs,
-      canvasWidth,
-      canvasHeight,
-    );
+    const frameId = window.requestAnimationFrame(() => {
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      drawTimeline(
+        context,
+        timelineStore.clips,
+        timelineStore.selectedClipIds,
+        timelineStore.playheadMs,
+        hoveredClipId,
+        dragPreview,
+        tracks,
+        pixelsPerMs,
+        canvasWidth,
+        canvasHeight,
+        marqueeSelection,
+        viewport.left,
+        viewport.width,
+      );
+    });
+    return () => window.cancelAnimationFrame(frameId);
   }, [
     canvasHeight,
     canvasSignature,
     canvasWidth,
     dragPreview,
     hoveredClipId,
+    marqueeSelection,
     pixelsPerMs,
     trackSignature,
     tracks,
     timelineStore.playheadMs,
-    timelineStore.selectedClipId,
+    timelineStore.selectedClipIds,
+    currentTheme,
+    viewport.left,
+    viewport.width,
   ]);
 
   const clearPlaybackTimer = useCallback((): void => {
@@ -298,7 +390,6 @@ const TimelineComposer: React.FC = observer(() => {
         }
         if (token !== playbackTokenRef.current) return;
         const offsetMs = Math.max(0, startMs - clip.startMs);
-        timelineStore.selectClip(clip.id);
         await playClipAudio(clip, offsetMs, token);
       }));
     } catch (error) {
@@ -311,8 +402,6 @@ const TimelineComposer: React.FC = observer(() => {
       }
     }
   }, [playClipAudio, stopPreview, timelineStore]);
-
-  useEffect(() => () => stopPreview(), [stopPreview]);
 
   const playOneClip = useCallback(async (clip: TimelineClip): Promise<void> => {
     if (!clip.audioUrl) return;
@@ -344,6 +433,57 @@ const TimelineComposer: React.FC = observer(() => {
     await playOneClip(selectedClip);
   }, [playOneClip, timelineStore]);
 
+  const clearDragStartTimer = useCallback((): void => {
+    if (dragStartTimerRef.current != null) {
+      window.clearTimeout(dragStartTimerRef.current);
+      dragStartTimerRef.current = null;
+    }
+  }, []);
+
+  const updateDragPreview = useCallback((preview: DragPreview | null): void => {
+    dragPreviewRef.current = preview;
+    setDragPreview(preview);
+  }, []);
+
+  const beginPendingDrag = useCallback((): void => {
+    if (!dragRef.current || dragRef.current.type !== 'pending') return;
+    const pending = dragRef.current;
+    dragRef.current = {
+      type: pending.edge === 'end' ? 'resize' : 'move',
+      clipId: pending.clipId,
+      pointerStartX: pending.pointerStartX,
+      pointerStartY: pending.pointerStartY,
+      clipStartMs: pending.clipStartMs,
+      clipDurationMs: pending.clipDurationMs,
+      selectedClipIds: pending.selectedClipIds,
+      groupStartMs: pending.groupStartMs,
+    };
+    setActiveEditorClipId(null);
+    updateDragPreview({
+      clipId: pending.clipId,
+      type: pending.edge === 'end' ? 'resize' : 'move',
+      startMs: pending.clipStartMs,
+      durationMs: pending.clipDurationMs,
+      trackId: undefined,
+      snapped: timelineStore.snapEnabled,
+      deltaMs: 0,
+      group: getGroupDragPreview(
+        timelineStore.clips,
+        pending.selectedClipIds,
+        pending.groupStartMs,
+        0,
+      ),
+    });
+  }, [timelineStore.clips, timelineStore.snapEnabled, updateDragPreview]);
+
+  useEffect(() => () => {
+    clearDragStartTimer();
+    if (scrollRafRef.current != null) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+    }
+    stopPreview();
+  }, [clearDragStartTimer, stopPreview]);
+
   const setPlayheadFromPointer = (event: React.PointerEvent<HTMLCanvasElement>): void => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -362,25 +502,65 @@ const TimelineComposer: React.FC = observer(() => {
     }
 
     const hit = hitTest(event, timelineStore.clips, tracks, pixelsPerMs, canvasRef.current);
-    event.currentTarget.setPointerCapture(event.pointerId);
     if (!hit) {
-      stopPreview();
-      setPlayheadFromPointer(event);
-      dragRef.current = { type: 'seek' };
+      const point = getCanvasPoint(event, canvasRef.current);
+      if (point && point.y >= RULER_HEIGHT) {
+        event.currentTarget.setPointerCapture(event.pointerId);
+        const marquee = {
+          type: 'marquee' as const,
+          startX: point.x,
+          startY: point.y,
+          currentX: point.x,
+          currentY: point.y,
+        };
+        dragRef.current = marquee;
+        setMarqueeSelection(marquee);
+      } else {
+        dragRef.current = null;
+      }
       setActiveEditorClipId(null);
+      setHoveredClipId(null);
       return;
     }
 
-    timelineStore.selectClip(hit.clip.id);
-    setActiveEditorClipId(hit.clip.id);
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const isSelectionModifier = event.shiftKey || event.metaKey || event.ctrlKey;
+    if (isSelectionModifier) {
+      timelineStore.toggleClipSelection(hit.clip.id);
+      if (!timelineStore.selectedClipIds.includes(hit.clip.id)) {
+        dragRef.current = null;
+        setHoveredClipId(null);
+        return;
+      }
+    } else if (!timelineStore.selectedClipIds.includes(hit.clip.id)) {
+      timelineStore.selectClip(hit.clip.id);
+    }
+    const selectedClipIds = timelineStore.selectedClipIds.includes(hit.clip.id)
+      ? [...timelineStore.selectedClipIds]
+      : [hit.clip.id];
+    const groupStartMs = Object.fromEntries(
+      timelineStore.clips
+        .filter((clip) => selectedClipIds.includes(clip.id))
+        .map((clip) => [clip.id, clip.startMs]),
+    );
     setHoveredClipId(hit.clip.id);
+    clearDragStartTimer();
     dragRef.current = {
-      type: hit.edge === 'end' ? 'resize' : 'move',
+      type: 'pending',
       clipId: hit.clip.id,
+      edge: hit.edge,
       pointerStartX: event.clientX,
+      pointerStartY: event.clientY,
       clipStartMs: hit.clip.startMs,
       clipDurationMs: hit.clip.durationMs,
+      selectedClipIds,
+      groupStartMs,
+      usedSelectionModifier: isSelectionModifier,
     };
+    dragStartTimerRef.current = window.setTimeout(() => {
+      dragStartTimerRef.current = null;
+      beginPendingDrag();
+    }, LONG_PRESS_DRAG_MS);
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>): void => {
@@ -389,25 +569,58 @@ const TimelineComposer: React.FC = observer(() => {
       setHoveredClipId(hit?.clip.id ?? null);
       return;
     }
+    if (dragRef.current.type === 'pending') {
+      const distancePx = Math.hypot(
+        event.clientX - dragRef.current.pointerStartX,
+        event.clientY - dragRef.current.pointerStartY,
+      );
+      if (distancePx < DRAG_START_THRESHOLD_PX) return;
+      clearDragStartTimer();
+      beginPendingDrag();
+      if (!dragRef.current || dragRef.current.type === 'pending') return;
+    }
     if (dragRef.current.type === 'seek') {
       setPlayheadFromPointer(event);
+      return;
+    }
+    if (dragRef.current.type === 'marquee') {
+      const point = getCanvasPoint(event, canvasRef.current);
+      if (!point) return;
+      const marquee = {
+        ...dragRef.current,
+        currentX: point.x,
+        currentY: point.y,
+      };
+      dragRef.current = marquee;
+      setMarqueeSelection(marquee);
       return;
     }
 
     const deltaMs = (event.clientX - dragRef.current.pointerStartX) / pixelsPerMs;
     if (dragRef.current.type === 'move') {
-      const unsnappedStartMs = Math.max(0, dragRef.current.clipStartMs + deltaMs);
-      setDragPreview({
+      const snappedStartMs = timelineStore.snapMs(Math.max(0, dragRef.current.clipStartMs + deltaMs));
+      const groupMinStartMs = Math.min(...Object.values(dragRef.current.groupStartMs));
+      const snappedDeltaMs = Math.max(snappedStartMs - dragRef.current.clipStartMs, -groupMinStartMs);
+      updateDragPreview({
         clipId: dragRef.current.clipId,
         type: 'move',
-        startMs: timelineStore.snapMs(unsnappedStartMs),
+        startMs: snappedStartMs,
         durationMs: dragRef.current.clipDurationMs,
-        trackId: getTrackIdFromPointer(event, tracks, canvasRef.current) ?? undefined,
+        trackId: dragRef.current.selectedClipIds.length > 1
+          ? undefined
+          : getTrackIdFromPointer(event, tracks, canvasRef.current) ?? undefined,
         snapped: timelineStore.snapEnabled,
+        deltaMs: snappedDeltaMs,
+        group: getGroupDragPreview(
+          timelineStore.clips,
+          dragRef.current.selectedClipIds,
+          dragRef.current.groupStartMs,
+          snappedDeltaMs,
+        ),
       });
     } else {
       const unsnappedDurationMs = Math.max(500, dragRef.current.clipDurationMs + deltaMs);
-      setDragPreview({
+      updateDragPreview({
         clipId: dragRef.current.clipId,
         type: 'resize',
         startMs: dragRef.current.clipStartMs,
@@ -419,19 +632,49 @@ const TimelineComposer: React.FC = observer(() => {
   };
 
   const handlePointerUp = (event: React.PointerEvent<HTMLCanvasElement>): void => {
-    if (dragRef.current) {
+    const pointerState = dragRef.current;
+    clearDragStartTimer();
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    if (dragPreview) {
-      if (dragPreview.type === 'move') {
-        timelineStore.moveClip(dragPreview.clipId, dragPreview.startMs, dragPreview.trackId);
+    const committedPreview = dragPreviewRef.current;
+    if (pointerState?.type === 'marquee') {
+      const selectedIds = getClipIdsInMarquee(
+        timelineStore.clips,
+        tracks,
+        pixelsPerMs,
+        pointerState,
+      );
+      timelineStore.setSelectedClips(selectedIds);
+    } else if (committedPreview) {
+      if (committedPreview.type === 'move') {
+        if (committedPreview.group && committedPreview.group.length > 1) {
+          timelineStore.moveSelectedClips(committedPreview.deltaMs ?? 0);
+        } else {
+          timelineStore.moveClip(committedPreview.clipId, committedPreview.startMs, committedPreview.trackId);
+        }
       } else {
-        timelineStore.resizeClip(dragPreview.clipId, dragPreview.durationMs);
-        timelineStore.rippleFrom(dragPreview.clipId);
+        timelineStore.resizeClip(committedPreview.clipId, committedPreview.durationMs);
+        timelineStore.rippleFrom(committedPreview.clipId);
       }
+    } else if (pointerState?.type === 'pending' && !pointerState.usedSelectionModifier) {
+      timelineStore.selectClip(pointerState.clipId);
+      setActiveEditorClipId(pointerState.clipId);
+      setHoveredClipId(pointerState.clipId);
     }
     dragRef.current = null;
-    setDragPreview(null);
+    updateDragPreview(null);
+    setMarqueeSelection(null);
+  };
+
+  const handlePointerCancel = (event: React.PointerEvent<HTMLCanvasElement>): void => {
+    clearDragStartTimer();
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    dragRef.current = null;
+    updateDragPreview(null);
+    setMarqueeSelection(null);
   };
 
   const handleCanvasKeyDown = (event: React.KeyboardEvent<HTMLCanvasElement>): void => {
@@ -456,6 +699,115 @@ const TimelineComposer: React.FC = observer(() => {
     }
   };
 
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (isShortcutTargetBlocked(event.target)) return;
+      const key = event.key.toLowerCase();
+      const isTimelineZoomCombo = (event.metaKey || event.ctrlKey) && (key === '=' || key === '+' || key === '-');
+      const isUndoRedoCombo = (event.metaKey || event.ctrlKey) && key === 'z';
+      if ((event.metaKey || event.ctrlKey || event.altKey) && !isTimelineZoomCombo && !isUndoRedoCombo) return;
+
+      if (isUndoRedoCombo) {
+        event.preventDefault();
+        if (event.shiftKey) {
+          timelineStore.redo();
+        } else {
+          timelineStore.undo();
+        }
+      } else if (key === ' ' || key === 'k') {
+        event.preventDefault();
+        if (timelineStore.isPreviewing) {
+          stopPreview();
+        } else {
+          void playFrom(timelineStore.playheadMs);
+        }
+      } else if (key === 'escape') {
+        event.preventDefault();
+        stopPreview();
+        setActiveEditorClipId(null);
+        setHoveredClipId(null);
+      } else if (key === 'j') {
+        event.preventDefault();
+        stopPreview();
+        timelineStore.setPlayhead(timelineStore.playheadMs - (event.shiftKey ? 5_000 : 1_000));
+      } else if (key === 'l') {
+        event.preventDefault();
+        if (!timelineStore.isPreviewing) void playFrom(timelineStore.playheadMs);
+      } else if (key === 'home') {
+        event.preventDefault();
+        stopPreview();
+        timelineStore.setPlayhead(0);
+      } else if (key === 'end') {
+        event.preventDefault();
+        stopPreview();
+        timelineStore.setPlayhead(timelineStore.timelineDurationMs);
+      } else if (key === '=' || key === '+') {
+        event.preventDefault();
+        setZoomWithAnchor(timelineStore.zoom * 1.2);
+      } else if (key === '-') {
+        event.preventDefault();
+        setZoomWithAnchor(timelineStore.zoom / 1.2);
+      } else if (event.shiftKey && key === 'z') {
+        event.preventDefault();
+        fitTimelineToViewport();
+      } else if (key === 'n') {
+        event.preventDefault();
+        timelineStore.toggleSnap();
+      } else if (key === ',' || key === '.') {
+        event.preventDefault();
+        if (timelineStore.clips.length === 0) return;
+        const currentIndex = selectedClipIndex >= 0 ? selectedClipIndex : 0;
+        const nextIndex = key === ','
+          ? Math.max(0, currentIndex - 1)
+          : Math.min(timelineStore.clips.length - 1, currentIndex + 1);
+        const nextClip = timelineStore.clips[nextIndex];
+        timelineStore.selectClip(nextClip.id);
+        timelineStore.setPlayhead(nextClip.startMs);
+      } else if ((key === 'delete' || key === 'backspace') && selectedClip) {
+        event.preventDefault();
+        timelineStore.removeClip(selectedClip.id);
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [
+    fitTimelineToViewport,
+    playFrom,
+    selectedClip,
+    selectedClipIndex,
+    setZoomWithAnchor,
+    stopPreview,
+    timelineStore,
+  ]);
+
+  const handleTimelineWheel = useCallback((event: WheelEvent): void => {
+    if (!event.ctrlKey && !event.metaKey) return;
+    event.preventDefault();
+    const zoomFactor = Math.exp(-event.deltaY * 0.0025);
+    setZoomWithAnchor(timelineStore.zoom * zoomFactor, event.clientX);
+  }, [setZoomWithAnchor, timelineStore.zoom]);
+
+  useEffect(() => {
+    const scrollElement = timelineScrollRef.current;
+    if (!scrollElement) return;
+    scrollElement.addEventListener('wheel', handleTimelineWheel, { passive: false });
+    return () => scrollElement.removeEventListener('wheel', handleTimelineWheel);
+  }, [handleTimelineWheel]);
+
+  const handleTimelineScroll = (): void => {
+    if (scrollRafRef.current != null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const scrollElement = timelineScrollRef.current;
+      if (!scrollElement) return;
+      setViewport({
+        left: scrollElement.scrollLeft,
+        width: scrollElement.clientWidth,
+      });
+    });
+  };
+
   const handleCanvasBlur = (event: React.FocusEvent<HTMLCanvasElement>): void => {
     const nextTarget = event.relatedTarget as Node | null;
     if (nextTarget && editorRef.current?.contains(nextTarget)) return;
@@ -469,67 +821,13 @@ const TimelineComposer: React.FC = observer(() => {
           <div>
             <Card.Title className="text-base">Voice Timeline</Card.Title>
             <Card.Description className="text-xs">
-              Drag clips to arrange them. Click or drag on empty timeline to seek.
+              Click clips to edit. Long press or drag clips to move them.
             </Card.Description>
           </div>
           <div className="ml-auto flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              variant={timelineStore.isPreviewing ? 'secondary' : 'primary'}
-              onPress={() => {
-                if (timelineStore.isPreviewing) {
-                  stopPreview();
-                } else {
-                  void playFrom(timelineStore.playheadMs);
-                }
-              }}
-              isDisabled={!timelineStore.clips.some((clip) => clip.audioUrl)}
-            >
-              {timelineStore.isPreviewing ? <Pause size={14} /> : <Play size={14} />}
-              {timelineStore.isPreviewing ? 'Pause' : 'Play from Seek'}
-            </Button>
-            <Button size="sm" variant="ghost" onPress={stopPreview}>
-              <Square size={14} />
-              Stop
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onPress={playSelectedClip}
-              isDisabled={!selectedClip?.audioUrl || selectedClipMuted || timelineStore.isPreviewing}
-            >
-              <Play size={14} />
-              Play Clip
-            </Button>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Chip size="sm" variant="soft">
-            {generatedCount}/{timelineStore.clips.length} generated
-          </Chip>
-          <Chip size="sm" variant="soft" color="accent">
-            Seek {formatTime(timelineStore.playheadMs)}
-          </Chip>
-          <Button
-            size="sm"
-            variant={timelineStore.snapEnabled ? 'primary' : 'outline'}
-            onPress={() => timelineStore.toggleSnap()}
-          >
-            <Magnet size={14} />
-            Snap {timelineStore.snapEnabled ? 'On' : 'Off'}
-          </Button>
-          <Button size="sm" variant="ghost" onPress={() => timelineStore.addTrack()}>
-            <Plus size={14} />
-            Add Track
-          </Button>
-          <Button size="sm" variant="ghost" onPress={() => timelineStore.addClip(selectedClip?.id)}>
-            <Plus size={14} />
-            Add Clip
-          </Button>
-          <Button size="sm" variant="outline" onPress={() => timelineStore.generateAll()}>
-            <Wand2 size={14} />
-            Generate All
-          </Button>
+            <Chip size="sm" variant="soft">
+              {generatedCount}/{timelineStore.clips.length} generated
+            </Chip>
           <Button
             size="sm"
             variant="primary"
@@ -548,53 +846,119 @@ const TimelineComposer: React.FC = observer(() => {
             <Download size={14} />
             Export Tracks
           </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onPress={() => timelineStore.exportClips()}
+            isDisabled={timelineStore.isExporting || timelineStore.clips.length === 0}
+          >
+            <Download size={14} />
+            Export Clips
+          </Button>
+          </div>
         </div>
       </Card>
 
-      <div className="overflow-hidden rounded-2xl border border-[#30343a] bg-[#15171b] shadow-[0_18px_60px_rgba(0,0,0,0.28)]">
-        <div className="flex border-b border-[#2a2e35] bg-[#111317]">
+      <div className="tts-timeline-panel overflow-hidden rounded-2xl">
+        <div className="tts-timeline-header flex border-b">
           <div
-            className="shrink-0 border-r border-[#2a2e35] bg-[#171a1f] px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#8d96a3]"
+            className="tts-timeline-track-header flex shrink-0 items-center justify-between gap-2 border-r px-2 py-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-muted"
             style={{ width: TRACK_HEADER_WIDTH }}
           >
-            Tracks
+            <span>Tracks</span>
+            <Button isIconOnly size="sm" variant="ghost" onPress={() => timelineStore.addTrack()} aria-label="Add track">
+              <Plus size={14} />
+            </Button>
           </div>
           <div className="relative min-w-0 flex-1 px-3 py-2">
-            <div className="flex items-center justify-end gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                size="sm"
+                variant={timelineStore.isPreviewing ? 'secondary' : 'primary'}
+                onPress={() => {
+                  if (timelineStore.isPreviewing) {
+                    stopPreview();
+                  } else {
+                    void playFrom(timelineStore.playheadMs);
+                  }
+                }}
+                isDisabled={!timelineStore.clips.some((clip) => clip.audioUrl)}
+              >
+                {timelineStore.isPreviewing ? <Pause size={14} /> : <Play size={14} />}
+                {timelineStore.isPreviewing ? 'Pause' : 'Play'}
+              </Button>
+              <Button isIconOnly size="sm" variant="ghost" onPress={stopPreview} aria-label="Stop preview">
+                <Square size={14} />
+              </Button>
+              <Button
+                isIconOnly
+                size="sm"
+                variant="ghost"
+                onPress={playSelectedClip}
+                isDisabled={!selectedClip?.audioUrl || selectedClipMuted || timelineStore.isPreviewing}
+                aria-label="Play selected clip"
+              >
+                <Play size={14} />
+              </Button>
+              <Chip className="w-[90px] justify-center text-center" size="sm" variant="soft" color="accent">
+                {formatTime(timelineStore.playheadMs)}
+              </Chip>
+              <Button isIconOnly size="sm" variant="ghost" onPress={() => timelineStore.undo()} isDisabled={!timelineStore.canUndo} aria-label="Undo timeline action">
+                <Undo2 size={14} />
+              </Button>
+              <Button isIconOnly size="sm" variant="ghost" onPress={() => timelineStore.redo()} isDisabled={!timelineStore.canRedo} aria-label="Redo timeline action">
+                <Redo2 size={14} />
+              </Button>
+              <Button
+                size="sm"
+                variant={timelineStore.snapEnabled ? 'primary' : 'ghost'}
+                onPress={() => timelineStore.toggleSnap()}
+              >
+                <Magnet size={14} />
+                Snap
+              </Button>
+              <Button size="sm" variant="ghost" onPress={() => timelineStore.addClip(selectedClip?.id)}>
+                <Plus size={14} />
+                Clip
+              </Button>
               <Button isIconOnly size="sm" variant="ghost" onPress={() => setZoomWithAnchor(timelineStore.zoom / 1.25)} aria-label="Zoom out timeline">
                 <ZoomOut size={14} />
               </Button>
               <input
-                className="h-1.5 w-36 accent-[#36d1e0]"
+                className="h-1.5 w-36"
+                style={{ accentColor: 'hsl(var(--heroui-accent))' }}
                 type="range"
-                min={0.35}
+                min={0.001}
                 max={4}
-                step={0.05}
+                step={0.005}
                 value={timelineStore.zoom}
                 onChange={(event) => setZoomWithAnchor(Number(event.target.value))}
                 aria-label="Timeline zoom"
               />
-              <span className="min-w-10 text-center text-xs tabular-nums text-[#9aa4b2]">
+              <span className="min-w-10 text-center text-xs tabular-nums text-muted">
                 {Math.round(timelineStore.zoom * 100)}%
               </span>
               <Button isIconOnly size="sm" variant="ghost" onPress={() => setZoomWithAnchor(timelineStore.zoom * 1.25)} aria-label="Zoom in timeline">
                 <ZoomIn size={14} />
+              </Button>
+              <Button size="sm" variant="ghost" onPress={fitTimelineToViewport}>
+                Fit
               </Button>
             </div>
           </div>
         </div>
         <div className="flex max-h-[540px] min-h-[260px] overflow-y-auto">
           <div
-            className="relative shrink-0 border-r border-[#2a2e35] bg-[#171a1f]"
+            className="tts-timeline-track-header relative shrink-0 border-r"
             style={{ width: TRACK_HEADER_WIDTH, height: canvasHeight }}
           >
-            <div className="border-b border-[#2a2e35] px-3 text-[10px] text-[#76808d]" style={{ height: TRACK_TOP }}>
+            <div className="border-b border-border px-3 text-[10px] text-muted" style={{ height: TRACK_TOP }}>
               <div className="flex h-full items-end pb-2">00:00</div>
             </div>
             {tracks.map((track) => (
               <div
                 key={track.id}
-                className="absolute flex items-center gap-2 border-b border-[#252931] px-2"
+                className="absolute flex items-center gap-2 border-b border-border px-2"
                 style={{
                   top: getClipY(track.id, tracks),
                   width: TRACK_HEADER_WIDTH,
@@ -603,7 +967,7 @@ const TimelineComposer: React.FC = observer(() => {
               >
                 <button
                   type="button"
-                  className="grid h-7 w-7 place-items-center rounded-md bg-[#22262d] text-[#a7b0be] transition-colors hover:bg-[#2d333c] hover:text-white"
+                  className="tts-timeline-control grid h-7 w-7 place-items-center rounded-md transition-colors"
                   onClick={() => {
                     timelineStore.toggleTrackMute(track.id);
                     if (timelineStore.isPreviewing) stopPreview();
@@ -613,17 +977,32 @@ const TimelineComposer: React.FC = observer(() => {
                   {track.muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
                 </button>
                 <input
-                  className="min-w-0 flex-1 bg-transparent text-xs font-semibold text-[#c9d1dc] outline-none"
+                  className="min-w-0 flex-1 bg-transparent text-xs font-semibold text-foreground outline-none"
                   value={track.name}
                   onChange={(event) => timelineStore.renameTrack(track.id, event.target.value)}
                 />
-                <span className="rounded bg-[#252b33] px-1.5 py-0.5 text-[10px] tabular-nums text-[#8d96a3]">
+                <button
+                  type="button"
+                  className="tts-timeline-control grid h-7 w-7 place-items-center rounded-md transition-colors disabled:opacity-45"
+                  onClick={() => {
+                    void timelineStore.generateClips(timelineStore.clips.filter((clip) => clip.trackId === track.id));
+                  }}
+                  disabled={!timelineStore.clips.some((clip) => clip.trackId === track.id)}
+                  aria-label={`Generate clips on ${track.name}`}
+                >
+                  <Wand2 size={14} />
+                </button>
+                <span className="tts-timeline-count rounded px-1.5 py-0.5 text-[10px] tabular-nums">
                   {timelineStore.clips.filter((clip) => clip.trackId === track.id).length}
                 </span>
               </div>
             ))}
           </div>
-          <div ref={timelineScrollRef} className="min-w-0 flex-1 overflow-x-auto bg-[#15171b]">
+          <div
+            ref={timelineScrollRef}
+            className="min-w-0 flex-1 overflow-x-auto bg-[hsl(var(--timeline-canvas))]"
+            onScroll={handleTimelineScroll}
+          >
             <div className="relative" style={{ width: canvasWidth, height: canvasHeight }}>
               <canvas
                 ref={canvasRef}
@@ -631,7 +1010,7 @@ const TimelineComposer: React.FC = observer(() => {
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
-                onPointerCancel={handlePointerUp}
+                onPointerCancel={handlePointerCancel}
                 onPointerLeave={() => {
                   if (!activeEditorClipId && !dragRef.current) closeHoverSoon();
                 }}
@@ -718,7 +1097,7 @@ const TimelineClipCanvasEditor = observer(React.forwardRef<HTMLDivElement, {
     <div
       id={`timeline-clip-${clip.id}`}
       ref={ref}
-      className="absolute z-10 max-h-[118px] overflow-y-auto rounded-2xl border border-accent/70 bg-surface/95 p-2 text-foreground shadow-xl backdrop-blur"
+      className="absolute z-10 max-h-[180px] overflow-y-auto rounded-2xl border border-accent/70 bg-surface/95 p-2 text-foreground shadow-xl backdrop-blur"
       style={style}
       tabIndex={-1}
       onPointerDown={(event) => event.stopPropagation()}
@@ -754,6 +1133,11 @@ const TimelineClipCanvasEditor = observer(React.forwardRef<HTMLDivElement, {
           placeholder="输入这一段需要配音的文字..."
           onChange={(event) => timelineStore.updateClipText(clip.id, event.target.value)}
         />
+        {clip.emotion && (
+          <div className="rounded-xl bg-accent-soft px-3 py-1 text-xs text-accent">
+            Emotion: {clip.emotion}
+          </div>
+        )}
         {clip.error && (
           <Chip color="danger" size="sm" variant="soft">
             {clip.error}
@@ -868,7 +1252,7 @@ function getClipEditorStyle(
 function drawTimeline(
   context: CanvasRenderingContext2D,
   clips: TimelineClip[],
-  selectedClipId: string | null,
+  selectedClipIds: string[],
   playheadMs: number,
   hoveredClipId: string | null,
   dragPreview: DragPreview | null,
@@ -876,58 +1260,76 @@ function drawTimeline(
   pixelsPerMs: number,
   width: number,
   height: number,
+  marqueeSelection: MarqueeSelection | null,
+  viewportLeft: number,
+  viewportWidth: number,
 ): void {
-  context.clearRect(0, 0, width, height);
-  context.fillStyle = '#15171b';
-  context.fillRect(0, 0, width, height);
+  const visibleLeft = Math.max(0, viewportLeft - 240);
+  const visibleRight = Math.min(width, viewportLeft + viewportWidth + 240);
+  const visibleWidth = Math.max(0, visibleRight - visibleLeft);
+  context.clearRect(visibleLeft, 0, visibleWidth, height);
+  context.fillStyle = getCanvasColor('--timeline-canvas', '#eef1f5');
+  context.fillRect(visibleLeft, 0, visibleWidth, height);
 
-  drawGrid(context, tracks, pixelsPerMs, width, height);
+  drawGrid(context, tracks, pixelsPerMs, height, visibleLeft, visibleRight);
 
   clips.forEach((clip, index) => {
     const track = tracks.find((item) => item.id === clip.trackId);
     const x = clip.startMs * pixelsPerMs;
     const y = getClipY(clip.trackId, tracks);
     const clipWidth = Math.max(36, clip.durationMs * pixelsPerMs);
-    const isSelected = selectedClipId === clip.id;
+    if (x + clipWidth < visibleLeft || x > visibleRight) return;
+    const isSelected = selectedClipIds.includes(clip.id);
     const isHovered = hoveredClipId === clip.id;
     const isBeingDragged = dragPreview?.clipId === clip.id;
+    const clipFill = getClipFill(clip, index);
+    const clipLabelColor = getReadableTextColor(clipFill);
 
     context.globalAlpha = isBeingDragged ? 0.35 : track?.muted ? 0.42 : 1;
-    context.fillStyle = getClipFill(clip, index);
+    context.fillStyle = clipFill;
     roundRect(context, x, y + 2, clipWidth, TRACK_HEIGHT - 4, 4);
     context.fill();
-    context.fillStyle = clip.status === 'ready' ? '#25e0df' : 'rgba(255,255,255,0.20)';
+    context.fillStyle = clip.status === 'ready' ? getCanvasColor('--heroui-accent', '#007aff') : getCanvasColor('--timeline-control-hover', '#d9dee7');
     roundRect(context, x, y + 2, clipWidth, 6, 4);
     context.fill();
     context.globalAlpha = 1;
 
     context.strokeStyle = isSelected
-      ? '#f4c542'
+      ? getCanvasColor('--heroui-accent', '#007aff')
       : isHovered
-        ? 'rgba(255,255,255,0.72)'
-        : 'rgba(255,255,255,0.18)';
+        ? getCanvasColor('--timeline-text-muted', '#68707c')
+        : getCanvasColor('--timeline-border', '#d5dbe5');
     context.lineWidth = isSelected || isHovered ? 2 : 1;
     context.stroke();
 
-    context.fillStyle = 'rgba(255,255,255,0.42)';
+    context.fillStyle = getCanvasColor('--timeline-control-hover', '#d9dee7');
     roundRect(context, x + clipWidth - HANDLE_WIDTH, y + 9, 4, TRACK_HEIGHT - 18, 2);
     context.fill();
 
     context.save();
     roundRect(context, x, y + 2, clipWidth, TRACK_HEIGHT - 4, 4);
     context.clip();
-    drawWaveform(context, clip, x + 6, y + 17, Math.max(0, clipWidth - 12), TRACK_HEIGHT - 21);
-    context.fillStyle = '#e8fbff';
+    drawWaveform(
+      context,
+      clip,
+      x + 6,
+      y + 17,
+      Math.max(0, clipWidth - 12),
+      TRACK_HEIGHT - 21,
+      visibleLeft,
+      visibleRight,
+    );
+    context.fillStyle = clipLabelColor;
     context.font = '600 12px system-ui, sans-serif';
     context.fillText(clip.voiceId || clip.role || 'Default', x + 10, y + 17);
     context.font = '11px system-ui, sans-serif';
-    context.fillStyle = 'rgba(232,251,255,0.76)';
+    context.fillStyle = toAlpha(clipLabelColor, 0.74);
     context.fillText(clip.text.slice(0, 48), x + 10, y + 32);
     context.restore();
 
     if (clip.generatedDurationMs != null) {
       const generatedX = x + clip.generatedDurationMs * pixelsPerMs;
-      context.strokeStyle = 'rgba(255,255,255,0.65)';
+      context.strokeStyle = getCanvasColor('--heroui-foreground-500', '#68707c');
       context.lineWidth = 1;
       context.setLineDash([3, 3]);
       context.beginPath();
@@ -941,19 +1343,47 @@ function drawTimeline(
   if (dragPreview) {
     const index = Math.max(0, clips.findIndex((clip) => clip.id === dragPreview.clipId));
     const draggedClip = clips[index];
+    if (dragPreview.type === 'move' && dragPreview.group && dragPreview.group.length > 1) {
+      dragPreview.group.forEach((preview) => {
+        const previewX = preview.startMs * pixelsPerMs;
+        const previewY = getClipY(preview.trackId, tracks);
+        const previewWidth = Math.max(36, preview.durationMs * pixelsPerMs);
+        context.fillStyle = preview.isDragged ? toAlpha(getCanvasColor('--heroui-accent', '#007aff'), 0.22) : toAlpha(getCanvasColor('--heroui-warning-500', '#f59e0b'), 0.12);
+        context.strokeStyle = preview.isDragged ? getCanvasColor('--heroui-accent', '#007aff') : getCanvasColor('--heroui-warning-500', '#f59e0b');
+        context.lineWidth = preview.isDragged ? 2 : 1.5;
+        context.setLineDash(preview.isDragged ? [8, 5] : [5, 5]);
+        roundRect(context, previewX, previewY + 2, previewWidth, TRACK_HEIGHT - 4, 4);
+        context.fill();
+        context.stroke();
+        context.setLineDash([]);
+      });
+    } else if (dragPreview.type === 'move') {
+      getMoveReflowPreview(clips, dragPreview).forEach((preview) => {
+        const sourceClip = clips.find((clip) => clip.id === preview.clipId);
+        if (!sourceClip) return;
+        const previewX = preview.startMs * pixelsPerMs;
+        const previewY = getClipY(preview.trackId, tracks);
+        const previewWidth = Math.max(36, preview.durationMs * pixelsPerMs);
+        context.fillStyle = preview.isDragged ? toAlpha(getCanvasColor('--heroui-accent', '#007aff'), 0.22) : toAlpha(getCanvasColor('--heroui-warning-500', '#f59e0b'), 0.12);
+        context.strokeStyle = preview.isDragged ? getCanvasColor('--heroui-accent', '#007aff') : getCanvasColor('--heroui-warning-500', '#f59e0b');
+        context.lineWidth = preview.isDragged ? 2 : 1.5;
+        context.setLineDash(preview.isDragged ? [8, 5] : [5, 5]);
+        roundRect(context, previewX, previewY + 2, previewWidth, TRACK_HEIGHT - 4, 4);
+        context.fill();
+        context.stroke();
+        context.setLineDash([]);
+      });
+    }
     if (dragPreview.type === 'resize' && draggedClip) {
-      const rippleDeltaMs = dragPreview.durationMs - draggedClip.durationMs;
-      clips
-        .filter((clip) => clip.trackId === draggedClip.trackId && clip.startMs > draggedClip.startMs)
-        .forEach((clip) => {
-        const rippleX = (clip.startMs + rippleDeltaMs) * pixelsPerMs;
-        const rippleY = getClipY(clip.trackId, tracks);
-        const rippleWidth = Math.max(36, clip.durationMs * pixelsPerMs);
-        context.fillStyle = 'rgba(59, 130, 246, 0.10)';
-        context.strokeStyle = 'rgba(96, 165, 250, 0.75)';
-        context.lineWidth = 1.5;
+      getResizeReflowPreview(clips, draggedClip, dragPreview.durationMs).forEach((preview) => {
+        const rippleX = preview.startMs * pixelsPerMs;
+        const rippleY = getClipY(preview.trackId, tracks);
+        const rippleWidth = Math.max(36, preview.durationMs * pixelsPerMs);
+        context.fillStyle = preview.isDragged ? toAlpha(getCanvasColor('--heroui-accent', '#007aff'), 0.18) : toAlpha(getCanvasColor('--heroui-warning-500', '#f59e0b'), 0.12);
+        context.strokeStyle = preview.isDragged ? getCanvasColor('--heroui-accent', '#007aff') : getCanvasColor('--heroui-warning-500', '#f59e0b');
+        context.lineWidth = preview.isDragged ? 2 : 1.5;
         context.setLineDash([6, 5]);
-        roundRect(context, rippleX, rippleY, rippleWidth, TRACK_HEIGHT, 10);
+        roundRect(context, rippleX, rippleY + 2, rippleWidth, TRACK_HEIGHT - 4, 4);
         context.fill();
         context.stroke();
         context.setLineDash([]);
@@ -964,77 +1394,100 @@ function drawTimeline(
     const x = dragPreview.startMs * pixelsPerMs;
     const y = getClipY(previewTrackId, tracks);
     const clipWidth = Math.max(36, dragPreview.durationMs * pixelsPerMs);
-    context.fillStyle = 'rgba(59, 130, 246, 0.18)';
-    context.strokeStyle = dragPreview.snapped ? getCanvasColor('--heroui-accent', '#8a4b16') : '#60a5fa';
-    context.lineWidth = 2;
-    context.setLineDash([8, 5]);
-    roundRect(context, x, y, clipWidth, TRACK_HEIGHT, 10);
-    context.fill();
-    context.stroke();
-    context.setLineDash([]);
+    if (dragPreview.type !== 'move') {
+      context.fillStyle = toAlpha(getCanvasColor('--heroui-accent', '#007aff'), 0.18);
+      context.strokeStyle = dragPreview.snapped ? getCanvasColor('--heroui-accent', '#007aff') : getCanvasColor('--heroui-primary-500', '#60a5fa');
+      context.lineWidth = 2;
+      context.setLineDash([8, 5]);
+      roundRect(context, x, y + 2, clipWidth, TRACK_HEIGHT - 4, 4);
+      context.fill();
+      context.stroke();
+      context.setLineDash([]);
+    }
 
-    context.strokeStyle = getCanvasColor('--heroui-accent', '#8a4b16');
+    context.strokeStyle = getCanvasColor('--heroui-accent', '#007aff');
     context.lineWidth = 1;
     context.beginPath();
     context.moveTo(x, RULER_HEIGHT);
     context.lineTo(x, height);
     context.stroke();
-    context.fillStyle = getCanvasColor('--heroui-accent', '#8a4b16');
+    context.fillStyle = getCanvasColor('--heroui-accent', '#007aff');
     context.font = '11px system-ui, sans-serif';
     context.fillText(`Drop ${formatTime(dragPreview.startMs)}`, x + 6, Math.max(18, y - 8));
   }
 
-  const playheadX = playheadMs * pixelsPerMs;
-  context.strokeStyle = getCanvasColor('--heroui-accent', '#8a4b16');
-  context.lineWidth = 2;
-  context.beginPath();
-  context.moveTo(playheadX, 0);
-  context.lineTo(playheadX, height);
-  context.stroke();
+  if (marqueeSelection) {
+    const rect = getNormalizedRect(
+      marqueeSelection.startX,
+      marqueeSelection.startY,
+      marqueeSelection.currentX,
+      marqueeSelection.currentY,
+    );
+    context.fillStyle = toAlpha(getCanvasColor('--heroui-accent', '#007aff'), 0.12);
+    context.strokeStyle = getCanvasColor('--heroui-accent', '#007aff');
+    context.lineWidth = 1.5;
+    context.setLineDash([6, 4]);
+    context.fillRect(rect.left, rect.top, rect.width, rect.height);
+    context.strokeRect(rect.left, rect.top, rect.width, rect.height);
+    context.setLineDash([]);
+  }
 
-  context.fillStyle = getCanvasColor('--heroui-accent', '#8a4b16');
-  context.beginPath();
-  context.moveTo(playheadX, RULER_HEIGHT - 2);
-  context.lineTo(playheadX - 6, RULER_HEIGHT - 12);
-  context.lineTo(playheadX + 6, RULER_HEIGHT - 12);
-  context.closePath();
-  context.fill();
+  const playheadX = playheadMs * pixelsPerMs;
+  if (playheadX >= visibleLeft && playheadX <= visibleRight) {
+    context.strokeStyle = getCanvasColor('--heroui-accent', '#007aff');
+    context.lineWidth = 2;
+    context.beginPath();
+    context.moveTo(playheadX, 0);
+    context.lineTo(playheadX, height);
+    context.stroke();
+
+    context.fillStyle = getCanvasColor('--heroui-accent', '#007aff');
+    context.beginPath();
+    context.moveTo(playheadX, RULER_HEIGHT - 2);
+    context.lineTo(playheadX - 6, RULER_HEIGHT - 12);
+    context.lineTo(playheadX + 6, RULER_HEIGHT - 12);
+    context.closePath();
+    context.fill();
+  }
 }
 
 function drawGrid(
   context: CanvasRenderingContext2D,
   tracks: TimelineTrack[],
   pixelsPerMs: number,
-  width: number,
   height: number,
+  visibleLeft: number,
+  visibleRight: number,
 ): void {
-  context.fillStyle = '#101217';
-  context.fillRect(0, 0, width, RULER_HEIGHT);
-  context.strokeStyle = '#2a2e35';
+  context.fillStyle = getCanvasColor('--timeline-ruler', '#ffffff');
+  context.fillRect(visibleLeft, 0, visibleRight - visibleLeft, RULER_HEIGHT);
+  context.strokeStyle = getCanvasColor('--timeline-border', '#d5dbe5');
   context.beginPath();
-  context.moveTo(0, RULER_HEIGHT);
-  context.lineTo(width, RULER_HEIGHT);
+  context.moveTo(visibleLeft, RULER_HEIGHT);
+  context.lineTo(visibleRight, RULER_HEIGHT);
   context.stroke();
 
   tracks.forEach((track) => {
     const y = getClipY(track.id, tracks);
-    context.fillStyle = track.muted ? '#171a20' : '#1b1f26';
-    context.fillRect(0, y - TRACK_GAP / 2, width, TRACK_HEIGHT + TRACK_GAP);
-    context.strokeStyle = '#2a2e35';
+    context.fillStyle = getCanvasColor(track.muted ? '--timeline-track-muted' : '--timeline-track', '#ffffff');
+    context.fillRect(visibleLeft, y - TRACK_GAP / 2, visibleRight - visibleLeft, TRACK_HEIGHT + TRACK_GAP);
+    context.strokeStyle = getCanvasColor('--timeline-border', '#d5dbe5');
     context.beginPath();
-    context.moveTo(0, y + TRACK_HEIGHT + TRACK_GAP / 2);
-    context.lineTo(width, y + TRACK_HEIGHT + TRACK_GAP / 2);
+    context.moveTo(visibleLeft, y + TRACK_HEIGHT + TRACK_GAP / 2);
+    context.lineTo(visibleRight, y + TRACK_HEIGHT + TRACK_GAP / 2);
     context.stroke();
   });
 
-  context.strokeStyle = 'rgba(124, 134, 148, 0.24)';
+  context.strokeStyle = toAlpha(getCanvasColor('--timeline-text-muted', '#68707c'), 0.24);
   context.lineWidth = 1;
-  context.fillStyle = '#8d96a3';
+  context.fillStyle = getCanvasColor('--timeline-text-muted', '#68707c');
   context.font = '11px system-ui, sans-serif';
 
   const majorStepMs = getRulerStepMs(pixelsPerMs);
   const minorStepMs = majorStepMs / 4;
-  for (let tickMs = 0; tickMs * pixelsPerMs < width; tickMs += minorStepMs) {
+  const firstTickMs = Math.max(0, Math.floor((visibleLeft / pixelsPerMs) / minorStepMs) * minorStepMs);
+  const lastTickMs = Math.ceil((visibleRight / pixelsPerMs) / minorStepMs) * minorStepMs;
+  for (let tickMs = firstTickMs; tickMs <= lastTickMs; tickMs += minorStepMs) {
     const x = tickMs * pixelsPerMs;
     const isMajor = Math.round(tickMs) % majorStepMs === 0;
     context.beginPath();
@@ -1071,35 +1524,188 @@ function drawWaveform(
   y: number,
   width: number,
   height: number,
+  visibleLeft: number,
+  visibleRight: number,
 ): void {
   if (width <= 8 || height <= 4) return;
   const barCount = Math.max(8, Math.floor(width / 5));
+  const barStep = width / barCount;
+  const firstBarIndex = Math.max(0, Math.floor((visibleLeft - x) / barStep) - 1);
+  const lastBarIndex = Math.min(barCount - 1, Math.ceil((visibleRight - x) / barStep) + 1);
+  if (firstBarIndex > lastBarIndex) return;
   const centerY = y + height / 2;
   context.fillStyle = clip.status === 'ready'
     ? 'rgba(8, 24, 30, 0.46)'
     : 'rgba(255, 255, 255, 0.18)';
-  for (let index = 0; index < barCount; index += 1) {
+  for (let index = firstBarIndex; index <= lastBarIndex; index += 1) {
     const seed = Math.abs(hashString(`${clip.id}:${index}`));
     const amplitude = 0.24 + ((seed % 100) / 100) * 0.72;
     const barHeight = Math.max(2, height * amplitude);
-    const barX = x + index * (width / barCount);
+    const barX = x + index * barStep;
     context.fillRect(barX, centerY - barHeight / 2, 2, barHeight);
   }
 }
 
+function getMoveReflowPreview(clips: TimelineClip[], dragPreview: DragPreview): ClipLayoutPreview[] {
+  const draggedClip = clips.find((clip) => clip.id === dragPreview.clipId);
+  if (!draggedClip) return [];
+  const targetTrackId = dragPreview.trackId ?? draggedClip.trackId;
+  const targetTrackClips = clips
+    .filter((clip) => clip.trackId === targetTrackId && clip.id !== draggedClip.id)
+    .sort((a, b) => a.startMs - b.startMs);
+  const insertIndex = targetTrackClips.findIndex((clip) => (
+    dragPreview.startMs < clip.startMs + clip.durationMs / 2
+  ));
+  const orderedClips = [...targetTrackClips];
+  orderedClips.splice(
+    insertIndex === -1 ? orderedClips.length : insertIndex,
+    0,
+    draggedClip,
+  );
+
+  let cursorMs = 0;
+  return orderedClips.map((clip) => {
+    const preferredStartMs = clip.id === draggedClip.id ? dragPreview.startMs : clip.startMs;
+    const startMs = Math.max(cursorMs, preferredStartMs);
+    const preview = {
+      clipId: clip.id,
+      trackId: targetTrackId,
+      startMs,
+      durationMs: clip.durationMs,
+      isDragged: clip.id === draggedClip.id,
+    };
+    cursorMs = startMs + clip.durationMs + TIMELINE_GAP_MS;
+    return preview;
+  });
+}
+
+function getGroupDragPreview(
+  clips: TimelineClip[],
+  selectedClipIds: string[],
+  groupStartMs: Record<string, number>,
+  deltaMs: number,
+): ClipLayoutPreview[] {
+  if (selectedClipIds.length <= 1) return [];
+  const selectedIds = new Set(selectedClipIds);
+  return clips
+    .filter((clip) => selectedIds.has(clip.id))
+    .map((clip) => ({
+      clipId: clip.id,
+      trackId: clip.trackId,
+      startMs: Math.max(0, (groupStartMs[clip.id] ?? clip.startMs) + deltaMs),
+      durationMs: clip.durationMs,
+      isDragged: true,
+    }));
+}
+
+function getResizeReflowPreview(
+  clips: TimelineClip[],
+  draggedClip: TimelineClip,
+  previewDurationMs: number,
+): ClipLayoutPreview[] {
+  const orderedClips = clips
+    .map((clip, clipIndex) => ({ clip, clipIndex }))
+    .sort((a, b) => a.clip.startMs - b.clip.startMs || a.clipIndex - b.clipIndex)
+    .map(({ clip }) => clip);
+  let cursorMs = 0;
+  let hasReachedDraggedClip = false;
+
+  return orderedClips.map((clip) => {
+    const durationMs = clip.id === draggedClip.id ? previewDurationMs : clip.durationMs;
+    let startMs: number;
+    if (clip.id === draggedClip.id) {
+      startMs = Math.max(cursorMs, clip.startMs);
+      hasReachedDraggedClip = true;
+    } else if (hasReachedDraggedClip) {
+      startMs = cursorMs;
+    } else {
+      startMs = Math.max(cursorMs, clip.startMs);
+    }
+    cursorMs = startMs + durationMs + TIMELINE_GAP_MS;
+    return {
+      clipId: clip.id,
+      trackId: clip.trackId,
+      startMs,
+      durationMs,
+      isDragged: clip.id === draggedClip.id,
+    };
+  });
+}
+
+function getClipIdsInMarquee(
+  clips: TimelineClip[],
+  tracks: TimelineTrack[],
+  pixelsPerMs: number,
+  marquee: MarqueeSelection,
+): string[] {
+  const rect = getNormalizedRect(marquee.startX, marquee.startY, marquee.currentX, marquee.currentY);
+  if (rect.width < DRAG_START_THRESHOLD_PX && rect.height < DRAG_START_THRESHOLD_PX) return [];
+  return clips
+    .filter((clip) => {
+      const x = clip.startMs * pixelsPerMs;
+      const y = getClipY(clip.trackId, tracks);
+      const width = Math.max(36, clip.durationMs * pixelsPerMs);
+      return rectsIntersect(rect, {
+        left: x,
+        top: y + 2,
+        width,
+        height: TRACK_HEIGHT - 4,
+      });
+    })
+    .map((clip) => clip.id);
+}
+
+function getCanvasPoint(
+  event: React.PointerEvent<HTMLCanvasElement>,
+  canvas: HTMLCanvasElement | null,
+): { x: number; y: number } | null {
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: event.clientX - rect.left,
+    y: event.clientY - rect.top,
+  };
+}
+
+function getNormalizedRect(
+  startX: number,
+  startY: number,
+  currentX: number,
+  currentY: number,
+): { left: number; top: number; width: number; height: number } {
+  const left = Math.min(startX, currentX);
+  const top = Math.min(startY, currentY);
+  return {
+    left,
+    top,
+    width: Math.abs(currentX - startX),
+    height: Math.abs(currentY - startY),
+  };
+}
+
+function rectsIntersect(
+  a: { left: number; top: number; width: number; height: number },
+  b: { left: number; top: number; width: number; height: number },
+): boolean {
+  return a.left < b.left + b.width
+    && a.left + a.width > b.left
+    && a.top < b.top + b.height
+    && a.top + a.height > b.top;
+}
+
 function getClipFill(clip: TimelineClip, index: number): string {
-  if (clip.status === 'failed') return '#9f2b35';
-  if (clip.status === 'generating') return '#a46c1b';
-  if (clip.status === 'ready') return '#168ca5';
+  if (clip.status === 'failed') return getCanvasColor('--heroui-danger-500', '#ff3b30');
+  if (clip.status === 'generating') return getCanvasColor('--heroui-warning-500', '#ff9500');
+  if (clip.status === 'ready') return getCanvasColor('--heroui-accent', '#007aff');
 
   const palette = [
-    '#2c6f9f',
-    '#5d4d9f',
-    '#8c4b80',
-    '#9a6a2f',
-    '#247d86',
-    '#3f5f9f',
-    '#3f7d5a',
+    '#007aff',
+    '#5856d6',
+    '#af52de',
+    '#ff2d55',
+    '#34c759',
+    '#5ac8fa',
+    '#ff9500',
   ];
   const key = clip.voiceId || clip.role || clip.id;
   return palette[Math.abs(hashString(key)) % palette.length] ?? palette[index % palette.length];
@@ -1185,6 +1791,84 @@ function getCanvasColor(variableName: string, fallback: string): string {
   return fallback;
 }
 
+function toAlpha(color: string, alpha: number): string {
+  if (color.startsWith('hsl(')) {
+    return color.replace(/^hsl\((.*)\)$/, `hsl($1 / ${alpha})`);
+  }
+  if (color.startsWith('rgb(')) {
+    return color.replace(/^rgb\((.*)\)$/, `rgb($1 / ${alpha})`);
+  }
+  if (color.startsWith('#')) {
+    const normalized = color.length === 4
+      ? `#${color[1]}${color[1]}${color[2]}${color[2]}${color[3]}${color[3]}`
+      : color;
+    const red = Number.parseInt(normalized.slice(1, 3), 16);
+    const green = Number.parseInt(normalized.slice(3, 5), 16);
+    const blue = Number.parseInt(normalized.slice(5, 7), 16);
+    return `rgb(${red} ${green} ${blue} / ${alpha})`;
+  }
+  return color;
+}
+
+function getReadableTextColor(background: string): string {
+  const rgb = parseCssColor(background);
+  if (!rgb) return '#ffffff';
+  const luminance = getRelativeLuminance(rgb);
+  const blackContrast = (luminance + 0.05) / 0.05;
+  const whiteContrast = 1.05 / (luminance + 0.05);
+  return blackContrast > whiteContrast ? '#111827' : '#ffffff';
+}
+
+function parseCssColor(color: string): { red: number; green: number; blue: number } | null {
+  const trimmed = color.trim().toLowerCase();
+  if (trimmed.startsWith('#')) {
+    const normalized = trimmed.length === 4
+      ? `#${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}${trimmed[3]}${trimmed[3]}`
+      : trimmed;
+    if (normalized.length !== 7) return null;
+    return {
+      red: Number.parseInt(normalized.slice(1, 3), 16),
+      green: Number.parseInt(normalized.slice(3, 5), 16),
+      blue: Number.parseInt(normalized.slice(5, 7), 16),
+    };
+  }
+
+  const hslMatch = trimmed.match(/^hsl\(\s*([\d.]+)\s+([\d.]+)%\s+([\d.]+)%/);
+  if (!hslMatch) return null;
+  return hslToRgb(Number(hslMatch[1]), Number(hslMatch[2]) / 100, Number(hslMatch[3]) / 100);
+}
+
+function hslToRgb(hue: number, saturation: number, lightness: number): { red: number; green: number; blue: number } {
+  const chroma = (1 - Math.abs(2 * lightness - 1)) * saturation;
+  const huePrime = ((hue % 360) + 360) % 360 / 60;
+  const x = chroma * (1 - Math.abs((huePrime % 2) - 1));
+  const [red1, green1, blue1] = huePrime < 1
+    ? [chroma, x, 0]
+    : huePrime < 2
+      ? [x, chroma, 0]
+      : huePrime < 3
+        ? [0, chroma, x]
+        : huePrime < 4
+          ? [0, x, chroma]
+          : huePrime < 5
+            ? [x, 0, chroma]
+            : [chroma, 0, x];
+  const match = lightness - chroma / 2;
+  return {
+    red: Math.round((red1 + match) * 255),
+    green: Math.round((green1 + match) * 255),
+    blue: Math.round((blue1 + match) * 255),
+  };
+}
+
+function getRelativeLuminance({ red, green, blue }: { red: number; green: number; blue: number }): number {
+  const [linearRed, linearGreen, linearBlue] = [red, green, blue].map((channel) => {
+    const value = channel / 255;
+    return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * linearRed + 0.7152 * linearGreen + 0.0722 * linearBlue;
+}
+
 function roundRect(
   context: CanvasRenderingContext2D,
   x: number,
@@ -1204,6 +1888,15 @@ function roundRect(
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
+}
+
+function isShortcutTargetBlocked(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tagName = target.tagName.toLowerCase();
+  if (target.isContentEditable || tagName === 'input' || tagName === 'textarea' || tagName === 'select') {
+    return true;
+  }
+  return Boolean(target.closest('button,a,[role="button"],[role="slider"],[contenteditable="true"]'));
 }
 
 function delay(ms: number): Promise<void> {
