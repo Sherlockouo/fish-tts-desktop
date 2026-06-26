@@ -1,21 +1,27 @@
-appId: com.electron.issue-tracker
-productName: Issue Tracker
+appId: studio.fish.tts-workshop
+productName: Fish TTS Workshop
 directories:
   output: release
   buildResources: resources
+asarUnpack:
+  - node_modules/ffmpeg-static/**
 files:
   - dist/**/*
   - dist-electron/**/*
   - package.json
+  - node_modules/ffmpeg-static/**
 mac:
+  icon: resources/icon.png
   target:
     - dmg
     - zip
-  category: public.app-category.developer-tools
+  category: public.app-category.music
 win:
+  icon: resources/icon.png
   target:
     - nsis
 linux:
+  icon: resources/icon.png
   target:
     - AppImage
     - deb
@@ -23,3 +29,8 @@ nsis:
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
+publish:
+  provider: github
+  owner: Sherlockouo
+  repo: electron-starter
+  releaseType: release

@@ -1,584 +1,157 @@
-/**
- * IPC Handlers — Main process side
- * §11: Batch IPC pattern + audio file management + export
- */
-import { ipcMain, BrowserWindow, dialog, app, safeStorage } from 'electron';
-import path from 'path';
-import fs from 'fs';
-import { v4 as uuidv4 } from 'uuid';
-import { getDatabase } from './db';
+import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { autoUpdater } from 'electron-updater';
+import { cacheStats, deleteCacheRecords, getCachedAudio, listCacheEntries, loadWorkspace, putCachedAudio, saveWorkspace } from './db';
+import { addReference, deleteReference, generateSpeech, hasAudioSignature, listVoices, renameReference, testConnection, type ApiProfile } from './fish';
+import { probeAudioDurationMs, runFfmpeg } from './ffmpeg';
+import type { ProcessingRequest } from './validation';
+import { assertMediaPath, createTtsCacheKey } from './validation';
+import { archiveImportedFile, deleteWorkspaceFile, ensureWorkspaceDirectories, getWorkspacePaths, moveWorkspaceFile, relativeWorkspacePath, saveScriptFile, saveVoiceRecording, type StorageKind } from './storage';
 
-const AUDIO_FILENAME_PATTERN = /^[0-9a-f-]{36}\.(wav|mp3|pcm|opus)$/i;
-const AUDIO_EXT_PATTERN = /^(wav|mp3|pcm|opus)$/i;
-const EXPORT_FILENAME_PATTERN = /^[^<>:"/\\|?*\x00-\x1F]+\.wav$/i;
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const SETTINGS_TABLE_PATTERN = /\bapp_settings\b/i;
-const MAX_SOURCE_TEXT_LENGTH = 20_000;
-const MAX_STYLE_LENGTH = 1_000;
-const MAX_MODEL_LENGTH = 100;
-const ENCRYPTED_PREFIX = 'enc:v1:';
-
-interface BatchQuery {
-  type: 'select' | 'run';
-  sql: string;
-  params: unknown[];
+function send(channel: string, payload: unknown): void {
+  for (const window of BrowserWindow.getAllWindows()) window.webContents.send(channel, payload);
 }
 
-interface AppSettings {
-  deepSeekApiKey?: string;
-  deepSeekModel?: string;
-  hasDeepSeekKey?: boolean;
-}
+const ttsInFlight = new Map<string, Promise<{ filename: string; url: string; path: string; size: number; cached: boolean; durationMs?: number }>>();
 
-interface GenerateScriptRequest {
-  requestId: string;
-  sourceText: string;
-  style: string;
-  model?: string;
-}
-
-interface ScriptRoleResult {
-  name: string;
-  type: 'character' | 'narrator';
-  description: string;
-  voiceId?: string;
-}
-
-interface ScriptLineResult {
-  id?: string;
-  role: string;
-  text: string;
-  emotion?: string;
-  voiceId?: string;
-}
-
-interface GenerateScriptResult {
-  roles: ScriptRoleResult[];
-  lines: ScriptLineResult[];
-}
-
-interface GenerateScriptPartial {
-  requestId: string;
-  result: GenerateScriptResult;
-}
-
-interface DeepSeekStreamChunk {
-  choices?: Array<{
-    delta?: {
-      content?: string;
-    };
-  }>;
-}
-
-const DEFAULT_DEEPSEEK_MODEL = 'deepseek-v4-pro';
-
-/**
- * Register all IPC handlers
- * §11: All handlers async. Long ops in worker threads.
- */
-export function registerIpcHandlers(): void {
-  const audioDir = path.join(app.getPath('userData'), 'audio');
-  const approvedExportDirs = new Set<string>();
-  if (!fs.existsSync(audioDir)) {
-    fs.mkdirSync(audioDir, { recursive: true });
-  }
-
-  /**
-   * §11: Batch IPC — Never N sequential IPC calls. Batch into one round-trip.
-   * Wraps all queries in a transaction for consistency.
-   */
-  ipcMain.handle('db:batch', (_event, queries: BatchQuery[]): unknown[] => {
-    validateBatchQueries(queries);
-    const db = getDatabase();
-
-    // Execute all queries in a single transaction
-    const results = db.transaction(() => {
-      return queries.map((query) => {
-        if (query.type === 'select') {
-          return db.prepare(query.sql).all(...query.params);
-        } else {
-          const result = db.prepare(query.sql).run(...query.params);
-          return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
-        }
-      });
-    })();
-
-    return results;
-  });
-
-  /**
-   * audio:save — Save audio bytes to userData/audio/<uuid>.<ext>
-   * Returns the filename (not full path) for use with app-audio:// protocol
-   */
-  ipcMain.handle('audio:save', (_event, data: { bytes: number[]; ext: string }): string => {
-    const ext = sanitizeAudioExtension(data.ext);
-    const filename = `${uuidv4()}.${ext}`;
-    const filePath = resolveAudioPath(audioDir, filename);
-    const buffer = Buffer.from(data.bytes);
-    fs.writeFileSync(filePath, buffer);
-    return filename;
-  });
-
-  /**
-   * audio:export — Copy audio file to user-selected directory
-   */
-  ipcMain.handle('audio:export', (_event, data: { filename: string; dstDir: string }): void => {
-    validateApprovedExportDir(data.dstDir, approvedExportDirs);
-    const srcPath = resolveAudioPath(audioDir, data.filename);
-    const dstPath = path.join(data.dstDir, data.filename);
-    if (fs.existsSync(srcPath)) {
-      fs.copyFileSync(srcPath, dstPath);
-    }
-  });
-
-  ipcMain.handle('audio:export-as', (_event, data: { filename: string; dstDir: string; exportName: string }): void => {
-    validateApprovedExportDir(data.dstDir, approvedExportDirs);
-    const srcPath = resolveAudioPath(audioDir, data.filename);
-    const exportName = sanitizeExportFilename(data.exportName);
-    const dstPath = path.join(data.dstDir, exportName);
-    if (fs.existsSync(srcPath)) {
-      fs.copyFileSync(srcPath, dstPath);
-    }
-  });
-
-  /**
-   * audio:read — Return saved audio bytes for renderer-side decoding/mixing
-   */
-  ipcMain.handle('audio:read', (_event, data: { filename: string }): number[] => {
-    const srcPath = resolveAudioPath(audioDir, data.filename);
-    if (!fs.existsSync(srcPath)) {
-      throw new Error(`Audio file not found: ${data.filename}`);
-    }
-    return Array.from(fs.readFileSync(srcPath));
-  });
-
-  ipcMain.handle('settings:get', (): AppSettings => {
-    const settings = getSettingsFromDb();
-    return {
-      deepSeekModel: settings.deepSeekModel,
-      hasDeepSeekKey: Boolean(settings.deepSeekApiKey?.trim()),
-    };
-  });
-
-  ipcMain.handle('settings:save', (_event, settings: AppSettings): void => {
-    const normalized = normalizeSettingsPayload(settings);
-    if (normalized.deepSeekApiKey != null) {
-      setSecretSetting('deepSeekApiKey', normalized.deepSeekApiKey);
-    }
-    setSetting('deepSeekModel', normalized.deepSeekModel || DEFAULT_DEEPSEEK_MODEL);
-  });
-
-  ipcMain.handle('deepseek:test', async (_event, settings: AppSettings): Promise<{ ok: boolean }> => {
-    const normalized = normalizeSettingsPayload(settings);
-    const saved = getSettingsFromDb();
-    const apiKey = normalized.deepSeekApiKey || saved.deepSeekApiKey;
-    const model = normalized.deepSeekModel || saved.deepSeekModel || DEFAULT_DEEPSEEK_MODEL;
-    if (!apiKey) {
-      throw new Error('DeepSeek API key is required');
-    }
-
-    const response = await fetch('https://api.deepseek.com/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: 'You are a health check endpoint. Reply with ok.' },
-          { role: 'user', content: 'ping' },
-        ],
-        max_tokens: 8,
-        stream: false,
-      }),
-    });
-
-    if (!response.ok) {
-      const message = await response.text();
-      throw new Error(`DeepSeek test failed: ${response.status} ${message}`);
-    }
-
-    return { ok: true };
-  });
-
-  ipcMain.handle('deepseek:generate-script', async (
-    event,
-    request: GenerateScriptRequest,
-  ): Promise<GenerateScriptResult> => {
-    const normalized = normalizeGenerateScriptPayload(request);
-    const settings = getSettingsFromDb();
-    const apiKey = settings.deepSeekApiKey?.trim();
-    if (!apiKey) {
-      throw new Error('Configure DeepSeek API key in Settings first');
-    }
-    if (!normalized.sourceText.trim()) {
-      throw new Error('Source text is required');
-    }
-
-    const response = await fetch('https://api.deepseek.com/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: normalized.model || settings.deepSeekModel || DEFAULT_DEEPSEEK_MODEL,
-        response_format: { type: 'json_object' },
-        stream: true,
-        messages: [
-          {
-            role: 'system',
-            content: [
-              '你是专业中文配音剧本编辑。必须只输出 JSON。',
-              'JSON schema: {"roles":[{"name":"角色名","type":"character|narrator","description":"角色说明"}],"lines":[{"role":"角色名","text":"包含语气标记且可直接配音的台词","emotion":"该句语气标记摘要"}]}',
-              '拆分成适合时间线配音的短句；保留旁白；不要输出 markdown。',
-              '如果一句话有情绪、音色、气声、笑声、停顿或表演方式，把标记直接放进 text 中受影响片段前，例如："今天天气真好！ [whisper] 你听见什么声音了吗？ [laughing tone] 真是太有趣了！"。',
-              'emotion 字段填写该句使用的语气标记摘要，例如 "whisper, laughing tone"；没有特殊语气时可以为空字符串。',
-            ].join('\n'),
-          },
-          {
-            role: 'user',
-            content: `风格要求：${normalized.style || '自然、适合中文配音'}\n\n原文：\n${normalized.sourceText}`,
-          },
-        ],
-      }),
-    });
-
-    if (!response.ok) {
-      const message = await response.text();
-      throw new Error(`DeepSeek failed: ${response.status} ${message}`);
-    }
-
-    if (!response.body) {
-      throw new Error('DeepSeek returned an empty stream');
-    }
-
-    const finalResult = await readDeepSeekScriptStream(response.body, (result) => {
-      const payload: GenerateScriptPartial = { requestId: normalized.requestId, result };
-      event.sender.send('deepseek:script-partial', payload);
-    });
-
-    return finalResult;
-  });
-
-  /**
-   * dialog:pickExportDir — Show native directory picker
-   */
-  ipcMain.handle('dialog:pickExportDir', async (): Promise<string | null> => {
-    const win = BrowserWindow.getFocusedWindow();
-    if (!win) return null;
-    const result = await dialog.showOpenDialog(win, {
-      properties: ['openDirectory', 'createDirectory'],
-      title: 'Select Export Directory',
-    });
-    if (result.canceled || result.filePaths.length === 0) return null;
-    approvedExportDirs.add(result.filePaths[0]);
-    return result.filePaths[0];
-  });
-
-  /**
-   * §9: Sync request handler — no-op for TTS workshop (local only)
-   */
-  ipcMain.handle('sync:request', () => {
-    return { success: true };
-  });
-}
-
-/**
- * §11: Push deltas to renderer (not request-response)
- */
-export function pushDelta(delta: {
-  entity: string;
-  operation: 'insert' | 'update' | 'delete';
-  data: Record<string, unknown>;
-  id: string;
-  timestamp: number;
-}): void {
-  const windows = BrowserWindow.getAllWindows();
-  for (const win of windows) {
-    win.webContents.send('sync:delta', delta);
-  }
-}
-
-function sanitizeAudioExtension(ext: string): string {
-  if (!AUDIO_EXT_PATTERN.test(ext)) {
-    throw new Error(`Unsupported audio extension: ${ext}`);
-  }
-  return ext.toLowerCase();
-}
-
-function resolveAudioPath(audioDir: string, filename: string): string {
-  if (!AUDIO_FILENAME_PATTERN.test(filename) || path.basename(filename) !== filename) {
-    throw new Error(`Invalid audio filename: ${filename}`);
-  }
-
-  const resolvedAudioDir = path.resolve(audioDir);
-  const resolvedFilePath = path.resolve(resolvedAudioDir, filename);
-  if (!resolvedFilePath.startsWith(`${resolvedAudioDir}${path.sep}`)) {
-    throw new Error(`Invalid audio path: ${filename}`);
-  }
-
-  return resolvedFilePath;
-}
-
-function normalizeScriptResult(value: unknown): GenerateScriptResult {
-  if (!isRecord(value)) {
-    throw new Error('DeepSeek response is not a JSON object');
-  }
-
-  const rawRoles = Array.isArray(value.roles) ? value.roles : [];
-  const rawLines = Array.isArray(value.lines) ? value.lines : [];
-  const roles: ScriptRoleResult[] = rawRoles
-    .filter(isRecord)
-    .map((role) => ({
-      name: asString(role.name, '旁白'),
-      type: role.type === 'character' ? 'character' : 'narrator',
-      description: asString(role.description, ''),
-      voiceId: asOptionalString(role.voiceId),
-    }));
-
-  const lines: ScriptLineResult[] = rawLines
-    .filter(isRecord)
-    .map((line) => {
-      const text = asString(line.text, '');
-      return {
-        id: asOptionalString(line.id),
-        role: asString(line.role, roles[0]?.name ?? '旁白'),
-        text,
-        emotion: asOptionalString(line.emotion) || extractEmotionMarkers(text),
-        voiceId: asOptionalString(line.voiceId),
-      };
-    })
-    .filter((line) => line.text.trim().length > 0);
-
-  if (lines.length === 0) {
-    throw new Error('DeepSeek response did not include script lines');
-  }
-
-  return {
-    roles: roles.length > 0 ? roles : [{ name: '旁白', type: 'narrator', description: 'Narration' }],
-    lines,
-  };
-}
-
-async function readDeepSeekScriptStream(
-  body: ReadableStream<Uint8Array>,
-  onParsed: (result: GenerateScriptResult) => void,
-): Promise<GenerateScriptResult> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let sseBuffer = '';
-  let content = '';
-  let latestParsed: GenerateScriptResult | null = null;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      sseBuffer += decoder.decode();
-      break;
-    }
-
-    sseBuffer += decoder.decode(value, { stream: true });
-    const parts = sseBuffer.split(/\r?\n\r?\n/);
-    sseBuffer = parts.pop() ?? '';
-    for (const part of parts) {
-      const parsed = processDeepSeekSseEvent(part, content);
-      if (!parsed) continue;
-      content = parsed.content;
-      if (parsed.result) {
-        latestParsed = parsed.result;
-        onParsed(parsed.result);
-      }
-    }
-  }
-
-  if (sseBuffer.trim()) {
-    const parsed = processDeepSeekSseEvent(sseBuffer, content);
-    if (parsed) {
-      content = parsed.content;
-      if (parsed.result) {
-        latestParsed = parsed.result;
-        onParsed(parsed.result);
-      }
-    }
-  }
-
-  const finalParsed = latestParsed ?? tryParseScriptContent(content);
-  if (!finalParsed) {
-    throw new Error('DeepSeek finished without a valid script JSON');
-  }
-  return finalParsed;
-}
-
-function processDeepSeekSseEvent(
-  eventText: string,
-  currentContent: string,
-): { content: string; result: GenerateScriptResult | null } | null {
-  let content = currentContent;
-  let result: GenerateScriptResult | null = null;
-  const lines = eventText.split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) continue;
-    const data = trimmed.slice(5).trim();
-    if (!data || data === '[DONE]') continue;
-    try {
-      const chunk = JSON.parse(data) as DeepSeekStreamChunk;
-      const delta = chunk.choices?.[0]?.delta?.content;
-      if (!delta) continue;
-      content += delta;
-      result = tryParseScriptContent(content);
-    } catch {
-      // Ignore malformed or incomplete stream events; only valid script JSON is shown.
-    }
-  }
-  return content === currentContent && result == null ? null : { content, result };
-}
-
-function tryParseScriptContent(content: string): GenerateScriptResult | null {
+function cachedDurationMs(metadata: string): number | undefined {
   try {
-    return normalizeScriptResult(JSON.parse(content));
-  } catch {
-    return null;
-  }
-}
-
-function getSettingsFromDb(): Required<Pick<AppSettings, 'deepSeekModel'>> & Pick<AppSettings, 'deepSeekApiKey'> {
-  return {
-    deepSeekApiKey: getSecretSetting('deepSeekApiKey'),
-    deepSeekModel: getSetting('deepSeekModel') || DEFAULT_DEEPSEEK_MODEL,
-  };
-}
-
-function getSetting(key: string): string | undefined {
-  const db = getDatabase();
-  const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as { value?: string } | undefined;
-  return row?.value;
-}
-
-function setSetting(key: string, value: string): void {
-  const db = getDatabase();
-  db.prepare(`
-    INSERT INTO app_settings (key, value, updated_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-  `).run(key, value, Date.now());
-}
-
-function getSecretSetting(key: string): string | undefined {
-  const value = getSetting(key);
-  if (!value) return undefined;
-  if (!value.startsWith(ENCRYPTED_PREFIX)) {
-    setSecretSetting(key, value);
-    return value;
-  }
-
-  try {
-    const encrypted = Buffer.from(value.slice(ENCRYPTED_PREFIX.length), 'base64');
-    return safeStorage.decryptString(encrypted);
+    const value = (JSON.parse(metadata) as { durationMs?: unknown }).durationMs;
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
   } catch {
     return undefined;
   }
 }
 
-function setSecretSetting(key: string, value: string): void {
-  if (!safeStorage.isEncryptionAvailable()) {
-    throw new Error('Secure local storage is not available on this system');
-  }
-  const encrypted = safeStorage.encryptString(value);
-  setSetting(key, `${ENCRYPTED_PREFIX}${encrypted.toString('base64')}`);
+async function removeCacheEntries(entries: Array<{ cacheKey: string; filePath: string }>): Promise<void> {
+  await Promise.all(entries.map((entry) => fs.rm(entry.filePath, { force: true })));
+  deleteCacheRecords(entries.map((entry) => entry.cacheKey));
 }
 
-function validateBatchQueries(queries: BatchQuery[]): void {
-  if (!Array.isArray(queries)) {
-    throw new Error('Invalid database query batch');
-  }
-  for (const query of queries) {
-    if (!query || (query.type !== 'select' && query.type !== 'run') || typeof query.sql !== 'string' || !Array.isArray(query.params)) {
-      throw new Error('Invalid database query');
+async function validCachedAudio(filePath: string, expectedSize: number): Promise<boolean> {
+  try {
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile() || stat.size !== expectedSize || stat.size < 4) return false;
+    const handle = await fs.open(filePath, 'r');
+    try { const header = Buffer.alloc(4); await handle.read(header, 0, 4, 0); return hasAudioSignature(header, path.extname(filePath).slice(1)); }
+    finally { await handle.close(); }
+  } catch { return false; }
+}
+
+export function registerIpcHandlers(): void {
+  ipcMain.handle('workspace:load', () => loadWorkspace());
+  ipcMain.handle('workspace:save', (_event, snapshot: unknown) => saveWorkspace(snapshot));
+  ipcMain.handle('workspace:paths', () => getWorkspacePaths());
+  ipcMain.handle('workspace:script-save', (_event, input: { path?: string; name: string; content: string }) => saveScriptFile(input));
+  ipcMain.handle('workspace:file-delete', (_event, filePath: string) => deleteWorkspaceFile(filePath));
+  ipcMain.handle('workspace:file-move', async (_event, input: { path: string; to: 'media' | 'effects'; name?: string }) => {
+    const result = await moveWorkspaceFile(input);
+    return { ...result, url: `workshop-media://${relativeWorkspacePath(result.path)}` };
+  });
+  ipcMain.handle('workspace:voice-recording-save', async (_event, input: { name: string; data: ArrayBuffer; type: string }) => {
+    const result = await saveVoiceRecording(input);
+    const wavPath = result.path.replace(/\.[^.]+$/, '.wav');
+    const outputPath = wavPath === result.path ? path.join(path.dirname(result.path), `${path.basename(result.path, path.extname(result.path))}-${randomUUID()}.wav`) : wavPath;
+    await runFfmpeg({ inputPath: result.path, outputPath, format: 'wav', sampleRate: 48000, bitrate: 192 }, () => undefined);
+    await fs.rm(result.path, { force: true });
+    const size = (await fs.stat(outputPath)).size;
+    return { path: outputPath, name: path.basename(outputPath), size, url: `workshop-media://${relativeWorkspacePath(outputPath)}` };
+  });
+
+  ipcMain.handle('dialog:import', async (_event, kind: StorageKind) => {
+    const result = await dialog.showOpenDialog({
+      properties: ['openFile', ...(kind !== 'script' ? ['multiSelections' as const] : [])],
+      filters: kind !== 'script'
+        ? [{ name: 'Audio', extensions: ['wav', 'mp3', 'flac', 'm4a', 'ogg', 'opus'] }]
+        : [{ name: 'Scripts', extensions: ['txt', 'md', 'srt', 'vtt', 'json'] }],
+    });
+    if (result.canceled) return [];
+    return Promise.all(result.filePaths.map(async (sourcePath) => {
+      const filePath = await archiveImportedFile(kind, sourcePath);
+      return { path: filePath, name: path.basename(filePath), size: (await fs.stat(filePath)).size, text: kind === 'script' ? await fs.readFile(filePath, 'utf8') : undefined, url: kind === 'script' ? undefined : `workshop-media://${relativeWorkspacePath(filePath)}` };
+    }));
+  });
+
+  ipcMain.handle('dialog:export', async (_event, defaultName: string) => {
+    const result = await dialog.showSaveDialog({ defaultPath: defaultName });
+    return result.canceled ? null : result.filePath;
+  });
+
+  ipcMain.handle('fish:test', (_event, profile: ApiProfile) => testConnection(profile));
+  ipcMain.handle('fish:voices', (_event, profile: ApiProfile) => listVoices(profile));
+  ipcMain.handle('fish:add-reference', async (_event, profile: ApiProfile, input: { id: string; text: string; audioPath: string }) => {
+    const voices = (await ensureWorkspaceDirectories()).voices;
+    await removeCacheEntries(listCacheEntries(input.id.trim()));
+    return addReference(profile, { ...input, audioPath: assertMediaPath(voices, input.audioPath) });
+  });
+  ipcMain.handle('fish:delete-reference', async (_event, profile: ApiProfile, referenceId: string) => {
+    await removeCacheEntries(listCacheEntries(referenceId));
+    await deleteReference(profile, referenceId);
+  });
+  ipcMain.handle('fish:rename-reference', async (_event, profile: ApiProfile, oldId: string, newId: string) => {
+    await removeCacheEntries(listCacheEntries(oldId));
+    await renameReference(profile, oldId, newId);
+  });
+  ipcMain.handle('fish:generate', async (_event, profile: ApiProfile, params: Record<string, unknown>) => {
+    const cacheKey = createTtsCacheKey(profile, params);
+    const cached = getCachedAudio(cacheKey);
+    if (cached && await validCachedAudio(cached.filePath, cached.size)) {
+      return { filename: path.basename(cached.filePath), url: `workshop-media://${relativeWorkspacePath(cached.filePath)}`, path: cached.filePath, size: cached.size, cached: true, durationMs: cachedDurationMs(cached.metadata) };
     }
-    if (SETTINGS_TABLE_PATTERN.test(query.sql)) {
-      throw new Error('Settings table is not accessible through generic database IPC');
+    if (cached) deleteCacheRecords([cacheKey]);
+    const running = ttsInFlight.get(cacheKey);
+    if (running) return running;
+    const task = (async () => {
+      const result = await generateSpeech(profile, params);
+      const dir = (await ensureWorkspaceDirectories()).cache;
+      const filename = `${cacheKey}.${result.format}`;
+      const filePath = path.join(dir, filename);
+      const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
+      await fs.writeFile(temporaryPath, result.bytes);
+      await fs.rename(temporaryPath, filePath).catch(async (error) => { await fs.rm(temporaryPath, { force: true }); throw error; });
+      const durationMs = await probeAudioDurationMs(filePath);
+      putCachedAudio(cacheKey, filePath, result.bytes.byteLength, { voice: params.reference_id, text: params.text, model: profile.model, format: result.format, durationMs });
+      return { filename, url: `workshop-media://${relativeWorkspacePath(filePath)}`, path: filePath, size: result.bytes.byteLength, cached: false, durationMs };
+    })();
+    ttsInFlight.set(cacheKey, task);
+    try { return await task; } finally { ttsInFlight.delete(cacheKey); }
+  });
+
+  ipcMain.handle('cache:stats', () => cacheStats());
+  ipcMain.handle('cache:clear', async () => {
+    await removeCacheEntries(listCacheEntries());
+    return cacheStats();
+  });
+
+  ipcMain.handle('ffmpeg:process', async (_event, request: ProcessingRequest) => {
+    const workspaceRoot = (await ensureWorkspaceDirectories()).root;
+    const safeRequest: ProcessingRequest = {
+      ...request,
+      inputPath: request.inputPath ? assertMediaPath(workspaceRoot, request.inputPath) : undefined,
+      mixInputs: request.mixInputs?.map((input) => assertMediaPath(workspaceRoot, input)),
+      timelineInputs: request.timelineInputs?.map((input) => ({ ...input, path: assertMediaPath(workspaceRoot, input.path) })),
+    };
+    const outputPath = request.outputPath || path.join((await ensureWorkspaceDirectories()).exports, `${randomUUID()}.${request.format}`);
+    return runFfmpeg({ ...safeRequest, outputPath }, (progress) => send('ffmpeg:progress', progress));
+  });
+
+  ipcMain.handle('updates:check', () => {
+    if (!app.isPackaged) {
+      send('updates:state', { state: 'current', version: app.getVersion() });
+      return null;
     }
-  }
-}
+    return autoUpdater.checkForUpdates();
+  });
+  ipcMain.handle('updates:download', () => autoUpdater.downloadUpdate());
+  ipcMain.handle('updates:install', () => autoUpdater.quitAndInstall());
 
-function normalizeSettingsPayload(value: unknown): AppSettings {
-  if (!isRecord(value)) {
-    throw new Error('Invalid settings payload');
-  }
-
-  return {
-    deepSeekApiKey: typeof value.deepSeekApiKey === 'string' ? value.deepSeekApiKey.trim() : undefined,
-    deepSeekModel: normalizeModel(value.deepSeekModel),
-  };
-}
-
-function normalizeGenerateScriptPayload(value: unknown): GenerateScriptRequest {
-  if (!isRecord(value)) {
-    throw new Error('Invalid script generation payload');
-  }
-  const requestId = typeof value.requestId === 'string' && UUID_PATTERN.test(value.requestId) ? value.requestId : '';
-  const sourceText = typeof value.sourceText === 'string' ? value.sourceText.trim() : '';
-  const style = typeof value.style === 'string' ? value.style.trim() : '';
-  if (!requestId) {
-    throw new Error('Invalid script generation request id');
-  }
-  if (!sourceText || sourceText.length > MAX_SOURCE_TEXT_LENGTH) {
-    throw new Error(`Source text must be 1-${MAX_SOURCE_TEXT_LENGTH} characters`);
-  }
-  if (style.length > MAX_STYLE_LENGTH) {
-    throw new Error(`Style must be ${MAX_STYLE_LENGTH} characters or fewer`);
-  }
-
-  return {
-    requestId,
-    sourceText,
-    style,
-    model: normalizeModel(value.model),
-  };
-}
-
-function normalizeModel(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const model = value.trim();
-  if (!model) return undefined;
-  if (model.length > MAX_MODEL_LENGTH || !/^[\w.-]+$/.test(model)) {
-    throw new Error('Invalid DeepSeek model name');
-  }
-  return model;
-}
-
-function sanitizeExportFilename(value: unknown): string {
-  const filename = typeof value === 'string' ? value.trim() : '';
-  if (!filename || !EXPORT_FILENAME_PATTERN.test(filename) || filename.includes('..')) {
-    throw new Error('Invalid export filename');
-  }
-  return filename;
-}
-
-function validateApprovedExportDir(dstDir: string, approvedExportDirs: Set<string>): void {
-  if (!approvedExportDirs.has(dstDir)) {
-    throw new Error('Export directory must be selected from the native picker first');
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function asString(value: unknown, fallback: string): string {
-  return typeof value === 'string' && value.trim() ? value : fallback;
-}
-
-function asOptionalString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value : undefined;
-}
-
-function extractEmotionMarkers(text: string): string | undefined {
-  const markers = Array.from(text.matchAll(/\[([^\]]+)\]/g))
-    .map((match) => match[1]?.trim())
-    .filter(Boolean);
-  return markers.length > 0 ? Array.from(new Set(markers)).join(', ') : undefined;
+  autoUpdater.autoDownload = false;
+  autoUpdater.on('checking-for-update', () => send('updates:state', { state: 'checking' }));
+  autoUpdater.on('update-not-available', (info) => send('updates:state', { state: 'current', version: info.version }));
+  autoUpdater.on('update-available', (info) => send('updates:state', { state: 'available', version: info.version }));
+  autoUpdater.on('download-progress', (info) => send('updates:state', { state: 'downloading', progress: info.percent }));
+  autoUpdater.on('update-downloaded', (info) => send('updates:state', { state: 'ready', version: info.version }));
+  autoUpdater.on('error', (error) => send('updates:state', { state: 'error', message: error.message }));
 }

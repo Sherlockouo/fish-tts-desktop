@@ -1,124 +1,53 @@
-/**
- * App Root — TTS Workshop navigation shell
- */
-import React, { Suspense, lazy, useRef } from 'react';
-import { observer } from 'mobx-react-lite';
-import { Button, Spinner } from '@heroui/react';
-import { gsap } from 'gsap';
-import { useGSAP } from '@gsap/react';
-import {
-  History,
-  Mic2,
-  Settings,
-  Sparkles,
-} from 'lucide-react';
-import { useStore, type AppPage } from './store';
+import { useEffect, useState } from 'react';
+import { AppHeader, Sidebar } from './components/AppChrome';
+import { Workbench } from './components/Workbench';
+import { Transport } from './components/Transport';
+import { EffectsView, MediaView, QueueView, RolesView, ScriptsView, SettingsView, VoicesView } from './views/LibraryViews';
+import { useWorkbench } from './state/WorkbenchContext';
 
-gsap.registerPlugin(useGSAP);
+function ActiveView() {
+  const app = useWorkbench();
+  if (app.view === 'scripts') return <ScriptsView />;
+  if (app.view === 'roles') return <RolesView />;
+  if (app.view === 'voices') return <VoicesView />;
+  if (app.view === 'media') return <MediaView />;
+  if (app.view === 'effects') return <EffectsView />;
+  if (app.view === 'queue') return <QueueView />;
+  if (app.view === 'settings') return <SettingsView />;
+  return <Workbench />;
+}
 
-// Lazy load heavy views
-const HistoryPanel = lazy(() => import('./views/HistoryPanel'));
-const ScriptGenerator = lazy(() => import('./views/ScriptGenerator'));
-const SettingsPage = lazy(() => import('./views/SettingsPage'));
-const VoiceTestPage = lazy(() => import('./views/VoiceTestPage'));
-const CommandPalette = lazy(() => import('./views/CommandPalette'));
-
-const LoadingFallback = () => (
-  <div className="flex items-center justify-center flex-1">
-    <Spinner size="sm" />
-  </div>
-);
-
-const App: React.FC = observer(() => {
-  const store = useStore();
-  const shellRef = useRef<HTMLDivElement>(null);
-
-  useGSAP(() => {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    gsap.from('.tts-shell-card', {
-      autoAlpha: 0,
-      y: 10,
-      scale: 0.992,
-      duration: 0.42,
-      ease: 'power2.out',
-      clearProps: 'transform,visibility,opacity',
-    });
-    gsap.from('.tts-nav-item', {
-      autoAlpha: 0,
-      x: -8,
-      duration: 0.32,
-      stagger: 0.045,
-      ease: 'power2.out',
-      clearProps: 'transform,visibility,opacity',
-      delay: 0.08,
-    });
-  }, { scope: shellRef });
+export default function App() {
+  const app = useWorkbench();
+  const [sidebarOpen, setSidebarOpen] = useState(() => localStorage.getItem('fish-sidebar-open') !== 'false');
+  const [inspectorOpen, setInspectorOpen] = useState(() => localStorage.getItem('fish-inspector-open') !== 'false');
+  const toggleSidebar = () => setSidebarOpen((value) => {
+    localStorage.setItem('fish-sidebar-open', String(!value));
+    return !value;
+  });
+  const toggleInspector = () => setInspectorOpen((value) => {
+    localStorage.setItem('fish-inspector-open', String(!value));
+    return !value;
+  });
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const editing = target?.matches('input, textarea, select, [contenteditable="true"]');
+      if (event.code === 'Space' && !editing) { event.preventDefault(); app.togglePlayback(); }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault(); void app.saveNow().then(() => app.notify('工作区已保存')).catch(() => app.notify('工作区保存失败'));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [app.notify, app.saveNow, app.togglePlayback]);
 
   return (
-    <div ref={shellRef} className="h-screen overflow-hidden bg-background p-2 text-foreground">
-      <div className="tts-shell-card flex  overflow-hidden rounded-[12px] h-full">
-        <aside className="flex w-56 shrink-0 flex-col border-r border-separator/80 bg-surface/90 px-3 pb-4 pt-10 drag-region">
-          <div className="no-drag-region px-2 pb-5">
-            <div className="text-lg font-bold tracking-tight">TTS Workshop</div>
-            <div className="text-xs text-muted">配音创作工作台</div>
-          </div>
-          <nav className="no-drag-region flex flex-1 flex-col gap-2">
-            <NavButton page="studio" icon={<Sparkles size={16} />} label="剧本 / 时间线" />
-            <NavButton page="voices" icon={<Mic2 size={16} />} label="音色 / 测试" />
-            <NavButton page="history" icon={<History size={16} />} label="历史记录" />
-            <div className="mt-auto">
-              <NavButton page="settings" icon={<Settings size={16} />} label="设置" />
-            </div>
-          </nav>
-        </aside>
-
-        <main className="min-w-0 flex-1 overflow-hidden">
-          <Suspense fallback={<LoadingFallback />}>
-            <ActivePage />
-          </Suspense>
-        </main>
-
-        {store.toast && (
-          <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-border bg-surface-secondary px-4 py-2 text-sm text-foreground shadow-lg animate-appearance-in">
-            {store.toast}
-          </div>
-        )}
-
-        {store.commandPaletteOpen && (
-          <Suspense fallback={null}>
-            <CommandPalette />
-          </Suspense>
-        )}
-      </div>
+    <div className="app-shell">
+      <AppHeader />
+      <div className={`app-body ${app.view === 'studio' ? 'has-transport' : ''} ${sidebarOpen ? '' : 'sidebar-collapsed'}`}><Sidebar open={sidebarOpen} onToggle={toggleSidebar} />{app.view === 'studio' ? <Workbench inspectorOpen={inspectorOpen} onToggleInspector={toggleInspector} /> : <ActiveView />}</div>
+      {app.view === 'studio' ? <Transport /> : null}
+      {app.toast ? <div className="toast" role="status" data-testid="toast">{app.toast}</div> : null}
     </div>
   );
-});
-
-const NavButton: React.FC<{
-  page: AppPage;
-  icon: React.ReactNode;
-  label: string;
-}> = observer(({ page, icon, label }) => {
-  const store = useStore();
-  const active = store.activePage === page;
-  return (
-    <Button
-      variant={active ? 'primary' : 'ghost'}
-      className="tts-nav-item w-full justify-start rounded-[12px]"
-      onPress={() => store.setActivePage(page)}
-    >
-      {icon}
-      {label}
-    </Button>
-  );
-});
-
-const ActivePage: React.FC = observer(() => {
-  const store = useStore();
-  if (store.activePage === 'voices') return <VoiceTestPage />;
-  if (store.activePage === 'history') return <HistoryPanel />;
-  if (store.activePage === 'settings') return <SettingsPage />;
-  return <ScriptGenerator />;
-});
-
-export default App;
+}
